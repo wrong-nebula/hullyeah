@@ -1,6 +1,6 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 767 KB native (645 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
+**A 913 KB native (826 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, quad-dominant pairing (`quadrify`), K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
 Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
 
@@ -10,12 +10,12 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 
 | Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.3 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **767 KB** CLI · **767 KB** MCP · **645 KB** WASM | **~1,240× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **913 KB** CLI · **897 KB** MCP · **826 KB** WASM | **~1,040× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports) | Pure Rust |
 | **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **13–22 ms** (`M1`–`M4`) · **35.3 ms** median across 1,000 CAD/scan meshes | **~44×–77× faster** |
 | **327k-Tri High-Poly Scan (`load + weld + repair + normals`)** | — | **`58.6 ms` load** · **`1.95 s` full 327k-tri repair** (flat-sort DSU `stats()`) | Verified on 983k raw verts |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
-| **MCP Tool Schema Budget** | — | **640 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
+| **MCP Tool Schema Budget** | — | **633 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
 | **1,000-Model Held-Out Forma Stress Test** | — | **1,000 / 1,000 (100.0% PASS)** in **10.14 s** total (`P95 = 130.0 ms`, external `trimesh` oracle) | 10 families × 100 seeds |
 | **Exact Polyhedral Inertia vs. `trimesh` Oracle** | `trimesh` + `scipy` | **`< 2.1e-5` rel err** (`< 1e-9` exact verts) across multi-material Forma assemblies → MJCF / URDF / OpenUSD | Auto density + stability |
 | **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
@@ -31,6 +31,9 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 | **Robotics & Physics Sim Export** | `\| physics(density=, mass=)` computes exact signed-tetrahedron mass, CoM, 3×3 inertia tensor, Jacobi principal axes, auto material-name densities, and 2D support-polygon tipping stability (`assert stable`, `assert mass`, `assert support_margin`). Exports self-contained **MuJoCo 3.x MJCF (`.xml`)**, **ROS/Gazebo/Isaac URDF (`.urdf`)**, and **OpenUSD `PhysicsRigidBodyAPI` + `PhysicsMassAPI` (`.usda`)**. |
 | **Scan-to-CAD Reverse Path (`Hullyeah → Forma`)** | `\| align_principal(up=, mode=)` (dominant face-normal frame + area-weighted PCA fallback), `\| flatten_base(tol=, depth=)` (exact plane-clip + ear-clipped dead-flat `z=0` datum base), and `\| simplify_planar(angle=, tol=)` (collapses coplanar/collinear facets while locking 3-plane CAD corners). |
 | **High-Poly & Broken GenAI Soup Toughness** | `\| voxel_remesh(res=64, smooth=2, project=true)` (leak-proof exterior-flood-fill SDF + Freudenthal 6-tetrahedra + fold/collision-guarded BVH projection) + `assert self_intersections == 0` (BVH Möller–Trumbore check) + flat-sort DSU `stats()` (`58.6 ms` load on 327k tris). |
+| **Form Hygiene, Equilibrium & Tier-0 Audit** | `\| fair(iters=3, tau=0.0025, restore=0.35, crease=60, pin_base=true)` (Dirichlet crease-pinned implicit cotangent fairing + exact volume projection), `\| stabilize(strength=1.0, margin=0.0)` (Make-It-Stand base-anchored shear -> `assert stable`, `assert tip_angle_deg`), and `\| audit(gap_tol=0.004, crease=45)` (multi-part spatial contact graph `contact_islands`, unweighted macro/micro `floating_parts`, split `within_intersections`/`cross_intersections`, smooth `panel_rms_deg`, and bilateral `sym_err`). |
+| **Quad, Local K/R/U & Subdivision Ops** | `\| quadrify(angle=30, preserve_uvs=true)` (native quad `.obj`/`.usda` export + `quad_ratio`/`quad_ang_out`), `\| local_remesh(select=, rings=, density=)` (region-locked K/R/U defect/spatial refinement with `ic == 100`), `\| subdivide(levels=1, compensate=true, crease=)` (shrinkage-compensated Loop subdivision), plus Kiln A.3 topology metrics (`val_irr`, `sl_1k`, `zf_pct`). |
+| **Warm Studio Clay & Zebra Diagnostic Lenses** | Zero-GPU software G-buffer renderer: crease-aware smooth normals, 3-point Oren-Nayar warm alabaster clay + 12-tap horizon SSAO + curvature cavity darkening (`--png` / `studio`), plus 4-view Nyquist-antialiased Zebra stripes + Contact AO + Curvature `H` diagnostic lens (`--zebra`, MCP `map: "zebra"`, WASM `"zebra_png"`). |
 | **Unix Streaming & Shared Forma Conventions** | `--in -` / `--out -` zero-temp-file binary streaming with magic-byte `.glb`/`.stl`/`.obj` detection, `-e <pipe>`, `--unit` / `--out-unit` (`m\|cm\|mm\|um\|in\|ft`), `--json` telemetry, shared DSL verbs (`align_z0`, `move`, `scale`, `units`, `rot`), and Forma-aligned exit codes (`0/1/2/3`). |
 
 ### Compiled-In `int8` Kernel Micro-Models (`5,112 B` Total, Pure Rust `const i8`, Zero Deps)
@@ -92,6 +95,7 @@ hullyeah eval --strict \
   --urdf asset_ready.urdf \
   --orm-map asset_orm.png \
   --render preview_4view.png \
+  --zebra preview_zebra.png \
   examples/concave_arch.hull
 
 # Stream directly via stdin/stdout for Scan-to-CAD (Hullyeah -> Forma) in mm
@@ -137,7 +141,8 @@ const usdaBytes   = await exportAsset(pipeline, "usda");       // OpenUSD + UsdP
 const tscnBytes   = await exportAsset(pipeline, "tscn");       // Godot 4 StaticBody3D + ConvexPolygonShape3D
 const mjcfBytes   = await exportAsset(pipeline, "mjcf");       // Self-contained MuJoCo 3.x MJCF with exact inertia
 const urdfBytes   = await exportAsset(pipeline, "urdf");       // ROS / Gazebo / Isaac Lab URDF with exact inertia
-const pngBytes    = await exportAsset(pipeline, "png");        // Zero-GPU 4-view (Mesh | Hulls | Front | UV)
+const pngBytes    = await exportAsset(pipeline, "png");        // Zero-GPU 4-view Warm Studio Clay (Mesh | Hulls/Zebra | Front | UV)
+const zebraBytes  = await exportAsset(pipeline, "zebra_png");  // 4-view Class-A Diagnostics (Zebra Front/Rear | Contact AO | Curvature H)
 ```
 
 ---

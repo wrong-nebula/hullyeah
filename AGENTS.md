@@ -15,13 +15,13 @@ Hullyeah (`hullyeah-3d`) is a pure-Rust/WASM zero-dependency headless 3D scan & 
 }
 ```
 
-### Exposed Tools (`640` `o200k` tokens total — strictly `< 650`, 100% parity across native & WASM MCP)
+### Exposed Tools (`633` `o200k` tokens total — strictly `< 650`, 100% parity across native & WASM MCP)
 | Tool | Purpose |
 |---|---|
-| `eval` | Execute transactional `Hullyeah-Pipe` v0.3 mesh conditioning code (`weld(preserve_parts=)`, `repair_non_manifold`, `align_principal`, `flatten_base`, `simplify_planar`, `remesh`, `voxel_remesh`, `decimate`, `lod`, `uv_pack`, `bake_maps`, `decompose(per_part=)`, `physics`; `strict: true` auto-rolls back failed contracts including `watertight`, `grounded`, `stable`, `self_intersections == 0`, while reporting candidate diagnostics). |
-| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, parts, PBR materials, exact inertia/stability, volume, bbox, UV coverage/`texel_cv`, baked maps, LODs, collision hulls) without mutating state. |
+| `eval` | Execute transactional `Hullyeah-Pipe` v0.3 mesh conditioning code (`weld(preserve_parts=)`, `repair_non_manifold`, `align_principal`, `flatten_base`, `simplify_planar`, `remesh`, `subdivide`, `local_remesh`, `voxel_remesh`, `decimate`, `quadrify`, `fair`, `stabilize`, `audit`, `lod`, `uv_pack`, `bake_maps`, `decompose(per_part=)`, `physics`; `strict: true` auto-rolls back failed contracts including `watertight`, `grounded`, `stable`, `self_intersections == 0`, `within_intersections == 0`, `contact_islands == 1`, `floating_parts == 0`, `panel_rms_deg`, `sym_err`, `tip_angle_deg`, while reporting candidate diagnostics). |
+| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, Kiln A.3 `val_irr`/`sl_1k`/`zf_pct`, parts, PBR materials, quads, exact inertia/stability, Tier-0 contact/symmetry audit, volume, bbox, UV coverage/`texel_cv`, baked maps, LODs, collision hulls) without mutating state. |
 | `tx` | O(1) `Arc` copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`. |
-| `export` | Export conditioned asset to `.glb` (multi-part + embedded compressed Normal/ORM/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls), `.obj`, `.stl`, OpenUSD `.usda` (`PhysicsMassAPI`), Godot 4 `.tscn`, MuJoCo `.xml` (MJCF), ROS `.urdf`, UV `.svg`, 4-view `.png`, or standalone baked `normal`/`ao`/`orm`/`albedo` PNGs. |
+| `export` | Export conditioned asset to `.glb` (multi-part + embedded compressed Normal/ORM/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls), `.obj` (native quads), `.stl`, OpenUSD `.usda` (`PhysicsMassAPI`), Godot 4 `.tscn`, MuJoCo `.xml` (MJCF), ROS `.urdf`, UV `.svg`, 4-view warm studio clay `.png`, 4-view Class-A `zebra` diagnostic `.png`, or standalone baked `normal`/`ao`/`orm`/`albedo` PNGs. |
 
 ## 2. Shell CLI & Direct Unix Streaming
 
@@ -61,4 +61,4 @@ cat raw_scan.glb \
 
 ## 3. Compiled-In `int8` Kernel Policies (`5.1 KB` Total, Zero Deps)
 
-Hullyeah embeds 5 bit-exact pure-Rust `const i8` micro-MLPs (`hull_policy.rs`, `uv_policy.rs` ×2, `qem_policy.rs`, `ao_policy.rs`) distilled offline from exact geometric/BVH/64-spp-raytraced oracles on disjoint Forma training seeds (`10000+`). They require zero external crates or runtime weights and run identically across native CLI/MCP (`767 KB`) and WASM (`645 KB`), achieving **1,000/1,000 (100.0%) PASS** in `10.14s` on the held-out Forma stress suite.
+Hullyeah embeds 5 bit-exact pure-Rust `const i8` micro-MLPs (`hull_policy.rs`, `uv_policy.rs` ×2, `qem_policy.rs`, `ao_policy.rs`) distilled offline from exact geometric/BVH/64-spp-raytraced oracles on disjoint Forma + CC0 training seeds. They require zero external crates or runtime weights and run identically across native CLI/MCP (`913 KB` / `897 KB`) and WASM (`826 KB`), achieving **1,000/1,000 (100.0%) PASS** in `10.14s` on the held-out Forma stress suite.

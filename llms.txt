@@ -5,5 +5,5 @@
 - Repository: https://github.com/wrong-nebula/hullyeah
 - npm package: `hullyeah-3d` (CLI `hullyeah-3d`, MCP `hullyeah-3d-mcp`, zero-import `wasm/hullyeah.wasm`)
 - Inputs: `.glb` (glTF 2.0 with scene-graph node transforms, `TEXCOORD_0`, `COLOR_0`, and embedded PNG `baseColorTexture`), `.obj` (with `vt` UVs), `.stl` (binary & ASCII), synthetic scan fixtures
-- Exports: `.glb` (with embedded compressed Normal/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls + UVs), `.obj`, `.stl`, OpenUSD `.usda` (`UsdPhysics.CollisionAPI` + `LODs`), Godot 4 `.tscn` (`ConvexPolygonShape3D`), UV `.svg`, 4-view studio `.png`, standalone baked `normal_png`/`ao_png`/`albedo_png`
+- Exports: `.glb` (multi-part + embedded compressed Normal/ORM/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls + UVs), `.obj` (native quads), `.stl`, OpenUSD `.usda` (`PhysicsMassAPI` + `CollisionAPI` + `LODs`), Godot 4 `.tscn` (`ConvexPolygonShape3D`), MuJoCo `.xml` (MJCF), ROS `.urdf`, UV `.svg`, 4-view warm studio clay `.png`, 4-view Class-A `zebra_png` (Zebra stripes / Contact AO / Curvature H), standalone baked `normal_png`/`ao_png`/`orm_png`/`albedo_png`
 - Docs: `README.md`, `AGENTS.md`, `SKILL.md`, `grammar/hullyeah_pipe.gbnf`, `docs/PHASE1_ARCHITECTURE_AUDIT.md`, `docs/PHASE2_LANGUAGE_ABLATION.md`
