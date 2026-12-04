@@ -1,6 +1,6 @@
 {
   "name": "hullyeah-3d",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency pure-Rust/WASM headless 3D scan & GenAI mesh conditioner, repair, Garland-Heckbert QEM decimation, UV atlas, LOD & CoACD-style convex collision hull engine for AI agents — CLI, WASM library, and MCP server.",
   "license": "MIT OR Apache-2.0",
   "author": "wrong-nebula",

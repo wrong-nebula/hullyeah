@@ -67,7 +67,7 @@ rl.on("line", (line) => {
   if (req.id === undefined) return;
 
   if (req.method === "initialize") {
-    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.3.0" } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.4.0" } } });
   } else if (req.method === "tools/list") {
     send({ jsonrpc: "2.0", id: req.id, result: TOOLS });
   } else if (req.method === "tools/call") {

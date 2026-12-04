@@ -19,5 +19,5 @@ name = "hullyeah-mcp"
 path = "src/main.rs"
 
 [dependencies]
-hullyeah-core = { version = "0.3.0", path = "../hullyeah-core" }
-hullyeah-lang = { version = "0.3.0", path = "../hullyeah-lang" }
+hullyeah-core = { version = "0.4.0", path = "../hullyeah-core" }
+hullyeah-lang = { version = "0.4.0", path = "../hullyeah-lang" }

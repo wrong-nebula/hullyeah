@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const engine = await getHullyeah();
 
 if (!args.length || args[0] === "-h" || args[0] === "--help") {
-  console.log("hullyeah-3d v0.3 (WASM) — usage: hullyeah-3d spec [--gbnf] | inspect <mesh.glb|obj|stl> | eval [--strict|--no-strict] [--load mesh.glb] [--out file.glb] [--obj file.obj] [--stl file.stl] [--usda file.usda] [--tscn file.tscn] [--draw file.svg] [--render file.png] [--normal-map file.png] [--ao-map file.png] [--albedo-map file.png] [script.hull]");
+  console.log("hullyeah-3d v0.4 (WASM) — usage: hullyeah-3d spec [--gbnf] | inspect <mesh.glb|obj|stl> | eval [--strict|--no-strict] [--quantize] [--load mesh.glb] [--out file.glb] [--usdz file.usdz] [--obj file.obj] [--stl file.stl] [--usda file.usda] [--tscn file.tscn] [--draw file.svg] [--render file.png] [--zebra file.png] [--normal-map file.png] [--ao-map file.png] [--orm-map file.png] [--albedo-map file.png] [script.hull]");
   process.exit(0);
 }
 
@@ -29,6 +29,7 @@ if (args[0] === "inspect") {
 
 if (args[0] === "eval") {
   let strict = true;
+  let quantize = false;
   let scriptPath = null;
   let loadPath = null;
   const outs = {};
@@ -36,8 +37,10 @@ if (args[0] === "eval") {
     const a = args[i];
     if (a === "--strict") strict = true;
     else if (a === "--no-strict") strict = false;
+    else if (a === "--quantize" || a === "-Q") quantize = true;
     else if (a === "--load") loadPath = args[++i];
     else if (a === "--out" || a === "--glb") outs.glb = args[++i];
+    else if (a === "--usdz") outs.usdz = args[++i];
     else if (a === "--obj") outs.obj = args[++i];
     else if (a === "--stl") outs.stl = args[++i];
     else if (a === "--usda") outs.usda = args[++i];
@@ -47,6 +50,7 @@ if (args[0] === "eval") {
     else if (a === "--zebra") outs.zebra_png = args[++i];
     else if (a === "--normal-map") outs.normal_png = args[++i];
     else if (a === "--ao-map") outs.ao_png = args[++i];
+    else if (a === "--orm-map") outs.orm_png = args[++i];
     else if (a === "--albedo-map") outs.albedo_png = args[++i];
     else if (!a.startsWith("-")) scriptPath = a;
   }
@@ -62,7 +66,8 @@ if (args[0] === "eval") {
   process.stdout.write(res.text);
   if (!res.ok && strict) process.exit(1);
   for (const [fmt, path] of Object.entries(outs)) {
-    writeFileSync(path, s.exportBytes(fmt));
+    const resolved = fmt === "glb" && quantize ? "glb_q" : fmt;
+    writeFileSync(path, s.exportBytes(resolved));
   }
   s.free();
 }

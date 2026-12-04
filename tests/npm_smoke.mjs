@@ -31,7 +31,7 @@ assert mean_ao >= 0.20
 `;
 
 const engine = await getHullyeah();
-assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.3"));
+assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.4"));
 assert.ok(engine.spec(true).includes("root"));
 
 const res = await evalPipe(script, { strict: true });
@@ -216,5 +216,5 @@ if (existsSync(nativeMcpBin)) {
 }
 
 console.log(
-  `PASS: hullyeah-3d v0.3 WASM + MCP suite (.glb=${glbBytes.length}B, .usda=${usdaBytes.length}B, .tscn=${tscnBytes.length}B, .svg=${svgBytes.length}B, .png=${pngBytes.length}B, ${parityNote})`
+  `PASS: hullyeah-3d v0.4 WASM + MCP suite (.glb=${glbBytes.length}B, .glb_q=${glbQBytes.length}B, .usdz=${usdzBytes.length}B, .usda=${usdaBytes.length}B, .tscn=${tscnBytes.length}B, .svg=${svgBytes.length}B, .png=${pngBytes.length}B, ${parityNote})`
 );

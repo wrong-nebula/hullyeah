@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "hullyeah-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hullyeah-core",
  "hullyeah-lang",
@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "hullyeah-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "hullyeah-lang"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hullyeah-core",
 ]
 
 [[package]]
 name = "hullyeah-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hullyeah-core",
  "hullyeah-lang",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "hullyeah-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hullyeah-core",
  "hullyeah-lang",

@@ -1449,7 +1449,7 @@ fn opt_bool(c: &Call, key: &str) -> Result<Option<bool>, String> {
 
 /// Compact ~360-token zero-shot language reference.
 pub fn spec_text() -> &'static str {
-    r#"# Hullyeah-Pipe v0.3 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
+    r#"# Hullyeah-Pipe v0.4 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
 Syntax: `name = source | op | op` (multi-line `|` ok, `#` comments).
 
 Sources:

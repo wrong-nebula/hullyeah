@@ -1,9 +1,9 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 962 KB native (846 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 32-byte `f32` BVH + ARM64 NEON `int8` SIMD baking, multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, quad-dominant pairing (`quadrify`), K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
+**A 1.0 MB native (903 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring 4-wide SIMD BVH4 + SoA leaf packets (NEON + AVX2/SSE2), opt-in zero-crate Apple Metal GPU baking (`--features gpu`, up to `4096²`), multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 64-byte-aligned `.usdz` + `KHR_mesh_quantization` `.glb` (`2.07×` smaller), field-aligned 4-RoSy quad retopology (`all_quads=true`), multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Hullyeah — 962 KB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
+  <img src="assets/readme_hero.png" alt="Hullyeah — 1.0 MB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
 </p>
 
 Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
@@ -12,20 +12,22 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 
 ## Measured Head-to-Head (`macOS arm64`)
 
-| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.3 (`--strict`)** | Delta |
+| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.4 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **962 KB** CLI · **946 KB** MCP · **846 KB** WASM | **~990× smaller** |
-| **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports) | Pure Rust |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **1.0 MB** CLI/MCP · **903 KB** WASM (`+17 KB` for `--features gpu` Metal) | **~950× smaller** |
+| **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports — even with `--features gpu` Metal) | Pure Rust |
 | **Cold Single-Mesh CLI Run** | **2,008.7 ms** (`Blender`) · **1,550 ms** (`trimesh`+`xatlas`) | **15.2 ms** (`statue`, *full QEM + UV + hulls + GLB*) | **`132×` vs Blender · `~100×` vs Python** |
 | **Multi-Core `hullyeah batch` (200 `.glb`s)** | **2,008.7 ms/mesh** (`Blender`) · **1,616.6 ms/mesh** (`Python`) | **2.71 ms/mesh** (`541.8 ms` med / `500.1 ms` best = **`369–400 meshes/s`**) | **`741×` vs Blender · `596×` vs Python** |
+| **4-Wide SIMD BVH4 + Metal GPU Raytrace AO** | 1,257.5 ms (`1024²` 64-spp 8-core NEON CPU) | **325.4 ms** `1024²` 64-spp Metal GPU · **650 ms** `2048²` (`2.53M` texels) | **`3.86×` GPU** · **`1.62×` BVH4 CPU** |
 | **327k-Tri High-Poly Scan (`load + weld + repair + normals`)** | — | **`58.6 ms` load** · **`1.95 s` full 327k-tri repair** (flat-sort DSU `stats()`) | Verified on 983k raw verts |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
-| **MCP Tool Schema Budget** | — | **633 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
+| **MCP Tool Schema Budget** | — | **636 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
 | **1,000-Model Held-Out Forma Stress Test** | — | **1,000 / 1,000 (100.0% PASS)** in **10.14 s** total (`P95 = 130.0 ms`, external `trimesh` oracle) | 10 families × 100 seeds |
 | **Exact Polyhedral Inertia vs. `trimesh` Oracle** | `trimesh` + `scipy` | **`< 2.1e-5` rel err** (`< 1e-9` exact verts) across multi-material Forma assemblies → MJCF / URDF / OpenUSD | Auto density + stability |
 | **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
-| **CPU Normal + AO/ORM Bake (`256²` / `512²` vs 64-spp RT)** | 594.5 ms (`Ray64` `256²`) | **20.8 ms** `256²` (**`28.6×`** faster, NEON + parallel) · **69.3 ms** `512²`, **`MAE = 0.0323`**, **0 grain** | **-31.0% MAE**, **+2.25 dB** vs heuristic SDF-AO |
-| **Watertight Voxel Remesh (`res=64`)** | — | **55.5 ms** (parallel narrow-band + plane early-out + flat CSR + 32B `f32` BVH) | **`3.8×` faster** than v0.2 |
+| **CPU Normal + AO/ORM Bake (`256²` / `512²` vs 64-spp RT)** | 594.5 ms (`Ray64` `256²`) | **20.8 ms** `256²` (**`28.6×`** faster, NEON/AVX2 + BVH4) · **63.2 ms** `512²`, **`MAE = 0.0323`** | **-31.0% MAE**, **+2.25 dB**, 0 grain |
+| **Compact `.glb` & `.usdz` Export** | Unquantized `f32` glTF (`22.8 KB`) | **`11.1 KB`** `KHR_mesh_quantization` `.glb` (**`2.07×` smaller**) · **64B-aligned `.usdz`** | Zero decoder deps |
+| **Watertight Voxel Remesh (`res=64`)** | — | **55.5 ms** (parallel narrow-band + plane early-out + flat CSR + 4-wide SIMD BVH4) | **`3.8×` faster** than v0.2 |
 | **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + glTF Packed ORM / Normal / Albedo / `TANGENT` / `LOD1` / `LOD2` | Verified |
 
 <p align="center">
@@ -42,7 +44,9 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 | **Scan-to-CAD Reverse Path (`Hullyeah → Forma`)** | `\| align_principal(up=, mode=)` (dominant face-normal frame + area-weighted PCA fallback), `\| flatten_base(tol=, depth=)` (exact plane-clip + ear-clipped dead-flat `z=0` datum base), and `\| simplify_planar(angle=, tol=)` (collapses coplanar/collinear facets while locking 3-plane CAD corners). |
 | **High-Poly & Broken GenAI Soup Toughness** | `\| voxel_remesh(res=64, smooth=2, project=true)` (leak-proof exterior-flood-fill SDF + Freudenthal 6-tetrahedra + fold/collision-guarded BVH projection) + `assert self_intersections == 0` (BVH Möller–Trumbore check) + flat-sort DSU `stats()` (`58.6 ms` load on 327k tris). |
 | **Form Hygiene, Equilibrium & Tier-0 Audit** | `\| fair(iters=3, tau=0.0025, restore=0.35, crease=60, pin_base=true)` (Dirichlet crease-pinned implicit cotangent fairing + exact volume projection), `\| stabilize(strength=1.0, margin=0.0)` (Make-It-Stand base-anchored shear -> `assert stable`, `assert tip_angle_deg`), and `\| audit(gap_tol=0.004, crease=45)` (multi-part spatial contact graph `contact_islands`, unweighted macro/micro `floating_parts`, split `within_intersections`/`cross_intersections`, smooth `panel_rms_deg`, and bilateral `sym_err`). |
-| **Quad, Local K/R/U & Subdivision Ops** | `\| quadrify(angle=30, preserve_uvs=true)` (native quad `.obj`/`.usda` export + `quad_ratio`/`quad_ang_out`), `\| local_remesh(select=, rings=, density=)` (region-locked K/R/U defect/spatial refinement with `ic == 100`), `\| subdivide(levels=1, compensate=true, crease=)` (shrinkage-compensated Loop subdivision), plus Kiln A.3 topology metrics (`val_irr`, `sl_1k`, `zf_pct`). |
+| **Quad Retopo, Local K/R/U & Subdivision** | `\| quadrify(angle=30, preserve_uvs=true, retopo=true, all_quads=true)` (Taubin curvature + crease-locked 4-RoSy cross-field, field-aligned edge flips, optional 100% all-quad midpoint split -> native quad `.obj`/`.usda`/`.usdz`), `\| local_remesh(select=, rings=, density=)` (region-locked K/R/U defect/spatial refinement with `ic == 100`), `\| subdivide(levels=1, compensate=true, crease=)` (shrinkage-compensated Loop subdivision), plus Kiln A.3 topology metrics (`val_irr`, `sl_1k`, `zf_pct`). |
+| **Zero-Dep `.usdz` & `KHR_mesh_quantization` `.glb`** | `--usdz asset.usdz` (64-byte-aligned uncompressed ZIP with `asset.usda`, `UsdPreviewSurface`, embedded Normal/ORM/Albedo PNGs, `PhysicsMassAPI` & hulls for Apple Quick Look / VisionOS / Isaac Sim) and `--quantize` (`i16` positions + TRS dequant, `i8` normals/tangents, `u16` UVs/indices — **`2.07×` smaller** `.glb` with full `parse_glb` round-trip). |
+| **Opt-In Metal GPU Compute (`--features gpu`)** | Zero-crate Apple `Metal.framework` Unified Memory compute shaders for `bake_maps(res=2048, samples=64, ao="raytrace", gpu=true)` (up to `4096²` bakes, **`3.86×` faster** `1024²` 64-spp raytrace vs. 8-core NEON CPU, `+17 KB` binary delta). |
 | **Warm Studio Clay & Zebra Diagnostic Lenses** | Zero-GPU software G-buffer renderer: crease-aware smooth normals, 3-point Oren-Nayar warm alabaster clay + 12-tap horizon SSAO + curvature cavity darkening (`--png` / `studio`), plus 4-view Nyquist-antialiased Zebra stripes + Contact AO + Curvature `H` diagnostic lens (`--zebra`, MCP `map: "zebra"`, WASM `"zebra_png"`). |
 | **Unix Streaming & Shared Forma Conventions** | `--in -` / `--out -` zero-temp-file binary streaming with magic-byte `.glb`/`.stl`/`.obj` detection, `-e <pipe>`, `--unit` / `--out-unit` (`m\|cm\|mm\|um\|in\|ft`), `--json` telemetry, shared DSL verbs (`align_z0`, `move`, `scale`, `units`, `rot`), and Forma-aligned exit codes (`0/1/2/3`). |
 
@@ -100,9 +104,10 @@ Full audits: [`docs/PHASE1_ARCHITECTURE_AUDIT.md`](docs/PHASE1_ARCHITECTURE_AUDI
 # Inspect any raw .glb, .obj, or .stl mesh (or `-` from stdin, with `--json` and `--unit mm`)
 hullyeah inspect --json raw_scan.glb
 
-# Condition a multi-part CAD assembly for games & robotics (glTF Packed ORM + OpenUSD Physics + MuJoCo MJCF + URDF)
-hullyeah eval --strict \
+# Condition a multi-part CAD assembly for games, VisionOS & robotics (quantized glTF + USDZ + OpenUSD + MJCF + URDF)
+hullyeah eval --strict --quantize \
   --out asset_ready.glb \
+  --usdz asset_ready.usdz \
   --usda asset_ready.usda \
   --tscn asset_ready.tscn \
   --mjcf asset_ready.xml \
@@ -153,6 +158,8 @@ const pipeline = `
 
 const diag = await evalPipe(pipeline, { strict: true });
 const glbBytes    = await exportAsset(pipeline, "glb");        // glTF 2.0 + embedded Normal/ORM/Albedo PBR + TANGENT + UCX_* hulls
+const glbQBytes   = await exportAsset(pipeline, "glb_q");      // Compact KHR_mesh_quantization glTF 2.0 (~2.1x smaller geometry)
+const usdzBytes   = await exportAsset(pipeline, "usdz");       // 64B-aligned USDZ bundle (asset.usda + embedded PBR PNGs + hulls)
 const normalBytes = await exportAsset(pipeline, "normal_png"); // Baked tangent-space Normal Map PNG
 const aoBytes     = await exportAsset(pipeline, "ao_png");     // Baked Fast-SDF-AO Map PNG
 const ormBytes    = await exportAsset(pipeline, "orm_png");    // Baked glTF Packed ORM Map PNG (R=AO, G=Rough, B=Metal)
@@ -170,7 +177,8 @@ const zebraBytes  = await exportAsset(pipeline, "zebra_png");  // 4-view Class-A
 
 ```bash
 cargo test
-cargo build --release
+cargo build --release                      # 1.0 MB zero-dep native CLI & MCP
+cargo build --release --features gpu       # +17 KB zero-crate Apple Metal GPU backend (macOS)
 npm run build:wasm
 npm test
 ```

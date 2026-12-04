@@ -28,7 +28,7 @@ fn main() {
 
         let resp = match method {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.3.0"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.4.0"}}}}}}"#
             ),
             "tools/list" => format!(r#"{{"jsonrpc":"2.0","id":{id_str},"result":{TOOLS_LIST_JSON}}}"#),
             "tools/call" => {
