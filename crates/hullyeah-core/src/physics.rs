@@ -35,6 +35,10 @@ pub struct PhysicsReport {
     /// Minimum signed horizontal distance (meters) from CoM XY to the support-polygon boundary
     /// (`> 0` = statically stable margin, `< 0` = tips over).
     pub support_margin: f64,
+    /// Tip-over margin angle in degrees: `atan2(support_margin, com.z - min.z)` (`> 0` stable, `< 0` tips).
+    pub tip_angle_deg: f64,
+    /// Euclidean distance (meters) between solid physical CoM and hollow-shell surface-area centroid.
+    pub com_visual_offset: f64,
 }
 
 /// Infer realistic default SI density (kg/m³) from a Forma / glTF material name when not explicitly given.
@@ -235,12 +239,96 @@ pub fn compute_physics_report(
     }
 
     let (stable, support_margin) = compute_tipping_stability(mesh, total.com);
+    let bb = mesh.aabb();
+    let z_min = if bb.is_valid() { bb.min.z } else { 0.0 };
+    let tip_angle_deg = support_margin
+        .atan2((total.com.z - z_min).max(1e-6))
+        .to_degrees();
+    let com_visual = surface_area_centroid(mesh);
+    let com_visual_offset = (total.com - com_visual).len();
     PhysicsReport {
         total,
         parts,
         stable,
         support_margin,
+        tip_angle_deg,
+        com_visual_offset,
     }
+}
+
+/// Area-weighted hollow-shell surface centroid of `mesh`.
+pub fn surface_area_centroid(mesh: &Mesh) -> Vec3 {
+    let mut acc = Vec3::ZERO;
+    let mut area_sum = 0.0_f64;
+    for &t in &mesh.tris {
+        let a = mesh.verts[t[0]];
+        let b = mesh.verts[t[1]];
+        let c = mesh.verts[t[2]];
+        let area = 0.5 * (b - a).cross(c - a).len();
+        if area > 1e-18 {
+            acc = acc + (a + b + c) * (area / 3.0);
+            area_sum += area;
+        }
+    }
+    if area_sum > 1e-15 {
+        acc / area_sum
+    } else if mesh.aabb().is_valid() {
+        mesh.aabb().center()
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Support polygon geometry on the resting base plane (`z <= min.z + tol`):
+/// returns `(hull_centroid_xy, hull_vertices_ccw, z_min, z_tol)`.
+pub fn support_hull_info(mesh: &Mesh) -> Option<(Vec2, Vec<Vec2>, f64, f64)> {
+    let bb = mesh.aabb();
+    if !bb.is_valid() || mesh.verts.is_empty() {
+        return None;
+    }
+    let h = bb.size().z.max(1e-4);
+    let z_tol = (h * 0.015).max(1e-3);
+    let z_thresh = bb.min.z + z_tol;
+    let mut pts: Vec<Vec2> = mesh
+        .verts
+        .iter()
+        .filter(|v| v.z <= z_thresh)
+        .map(|v| Vec2::new(v.x, v.y))
+        .collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let hull = convex_hull_2d(&mut pts);
+    let centroid = if hull.len() >= 3 {
+        // Exact 2D polygon area centroid for non-uniform base tessellations
+        let mut a2 = 0.0_f64;
+        let mut cx = 0.0_f64;
+        let mut cy = 0.0_f64;
+        for i in 0..hull.len() {
+            let p = hull[i];
+            let q = hull[(i + 1) % hull.len()];
+            let cr = p.x * q.y - q.x * p.y;
+            a2 += cr;
+            cx += (p.x + q.x) * cr;
+            cy += (p.y + q.y) * cr;
+        }
+        if a2.abs() > 1e-12 {
+            Vec2::new(cx / (3.0 * a2), cy / (3.0 * a2))
+        } else {
+            let n = hull.len() as f64;
+            Vec2::new(
+                hull.iter().map(|p| p.x).sum::<f64>() / n,
+                hull.iter().map(|p| p.y).sum::<f64>() / n,
+            )
+        }
+    } else {
+        let n = pts.len() as f64;
+        Vec2::new(
+            pts.iter().map(|p| p.x).sum::<f64>() / n,
+            pts.iter().map(|p| p.y).sum::<f64>() / n,
+        )
+    };
+    Some((centroid, hull, bb.min.z, z_tol))
 }
 
 fn scale_inertia(b: &mut BodyInertia, s: f64) {

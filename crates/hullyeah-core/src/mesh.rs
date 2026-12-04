@@ -1,6 +1,9 @@
 use std::sync::Arc;
+use crate::form::{AuditReport, FairReport, StabilizeReport};
+use crate::local::LocalRemeshReport;
 use crate::math::{Aabb, Vec2, Vec3};
 use crate::physics::PhysicsReport;
+use crate::quad::QuadReport;
 
 #[derive(Debug, Clone)]
 pub struct Texture2D {
@@ -263,9 +266,11 @@ impl Mesh {
         let bb = self.aabb();
         let f_cnt = self.tris.len();
         let mut degenerate_tris = 0usize;
+        let mut zero_area_tris = 0usize;
         let mut surface_area = 0.0_f64;
         let mut v6 = 0.0_f64;
         let mut used = vec![false; self.verts.len()];
+        let mut vert_deg = vec![0u32; self.verts.len()];
 
         // Flat packed half-edge array: (undirected_key, tri_idx | (fwd_bit << 31))
         // Zero HashMaps, zero per-edge Vecs -> ~10x faster on 100k-300k tri high-poly scans!
@@ -281,8 +286,12 @@ impl Mesh {
             let area = 0.5 * (b - a).cross(c - a).len();
             surface_area += area;
             v6 += a.dot(b.cross(c));
-            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] || area < 1e-14 {
+            let dup_vert = t[0] == t[1] || t[1] == t[2] || t[2] == t[0];
+            if dup_vert || area < 1e-14 {
                 degenerate_tris += 1;
+            }
+            if dup_vert || area < 1e-12 {
+                zero_area_tris += 1;
             }
             let ti32 = ti as u32;
             for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -306,6 +315,7 @@ impl Mesh {
         let mut boundary_edges = 0usize;
         let mut non_manifold_edges = 0usize;
         let mut winding_conflicts = 0usize;
+        let mut boundary_pairs: Vec<(usize, usize)> = Vec::new();
 
         let mut i = 0usize;
         while i < half_edges.len() {
@@ -315,9 +325,18 @@ impl Mesh {
                 j += 1;
             }
             e_cnt += 1;
+            let lo = (key >> 32) as usize;
+            let hi = (key & 0xFFFF_FFFF) as usize;
+            if lo != hi {
+                vert_deg[lo] = vert_deg[lo].saturating_add(1);
+                vert_deg[hi] = vert_deg[hi].saturating_add(1);
+            }
             let cnt = j - i;
             if cnt == 1 {
                 boundary_edges += 1;
+                if lo != hi {
+                    boundary_pairs.push((lo, hi));
+                }
             } else if cnt > 2 {
                 non_manifold_edges += 1;
             } else {
@@ -346,7 +365,35 @@ impl Mesh {
             }
         }
 
-        let v_used = used.iter().filter(|&&b| b).count();
+        let mut v_used = 0usize;
+        let mut v_irreg = 0usize;
+        for vi in 0..self.verts.len() {
+            if used[vi] {
+                v_used += 1;
+                if (vert_deg[vi] as isize - 6).abs() >= 2 {
+                    v_irreg += 1;
+                }
+            }
+        }
+        let valence_irregularity = if v_used > 0 { v_irreg as f64 / v_used as f64 } else { 0.0 };
+
+        // Kiln Appendix A.3 SL/1k: isolated boundary-graph components of 3..=8 verts where every vert has boundary degree 2.
+        let small_loops = if boundary_pairs.is_empty() {
+            0usize
+        } else {
+            count_small_boundary_loops(&boundary_pairs)
+        };
+        let small_loops_per_1k = if f_cnt > 0 {
+            1000.0 * small_loops as f64 / f_cnt as f64
+        } else {
+            0.0
+        };
+        let zero_face_pct = if f_cnt > 0 {
+            100.0 * zero_area_tris as f64 / f_cnt as f64
+        } else {
+            0.0
+        };
+
         let euler = v_used as isize - e_cnt as isize + f_cnt as isize;
         let watertight = f_cnt >= 4
             && boundary_edges == 0
@@ -369,6 +416,11 @@ impl Mesh {
             non_manifold_edges,
             winding_conflicts,
             degenerate_tris,
+            zero_area_tris,
+            zero_face_pct,
+            valence_irregularity,
+            small_loops,
+            small_loops_per_1k,
             components,
             watertight,
             euler,
@@ -382,6 +434,45 @@ impl Mesh {
     }
 }
 
+/// Count isolated connected components in the boundary-edge graph with 3..=8 vertices
+/// where every vertex has boundary degree 2 (Kiln Appendix A.3 `SL/1k`).
+fn count_small_boundary_loops(edges: &[(usize, usize)]) -> usize {
+    let mut adj: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::with_capacity(edges.len());
+    for &(u, v) in edges {
+        adj.entry(u).or_default().push(v);
+        adj.entry(v).or_default().push(u);
+    }
+    let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(adj.len());
+    let mut small_loops = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    for &start in adj.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        stack.clear();
+        stack.push(start);
+        let mut comp_verts = 0usize;
+        let mut all_deg2 = true;
+        while let Some(u) = stack.pop() {
+            comp_verts += 1;
+            if let Some(nbs) = adj.get(&u) {
+                if nbs.len() != 2 {
+                    all_deg2 = false;
+                }
+                for &nb in nbs {
+                    if visited.insert(nb) {
+                        stack.push(nb);
+                    }
+                }
+            }
+        }
+        if all_deg2 && (3..=8).contains(&comp_verts) {
+            small_loops += 1;
+        }
+    }
+    small_loops
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshStats {
     pub verts: usize,
@@ -391,6 +482,16 @@ pub struct MeshStats {
     pub non_manifold_edges: usize,
     pub winding_conflicts: usize,
     pub degenerate_tris: usize,
+    /// Triangles with area < 1e-12 or duplicate vertex indices (Kiln Appendix A.3 `ZF`).
+    pub zero_area_tris: usize,
+    /// Percentage (`0..100`) of zero-area faces (`ZF%`).
+    pub zero_face_pct: f64,
+    /// Fraction (`0..1`) of non-isolated vertices with `|valence - 6| >= 2` (Kiln `Val. irr.`).
+    pub valence_irregularity: f64,
+    /// Isolated open boundary loops of 3..=8 degree-2 vertices.
+    pub small_loops: usize,
+    /// Small open boundary loops per 1,000 faces (Kiln `SL/1k`).
+    pub small_loops_per_1k: f64,
     pub components: usize,
     pub watertight: bool,
     pub euler: isize,
@@ -453,6 +554,11 @@ pub struct AssetState {
     pub uv_report: Option<UvReport>,
     pub bake_report: Option<Arc<BakeReport>>,
     pub physics_report: Option<Arc<PhysicsReport>>,
+    pub quad_report: Option<Arc<QuadReport>>,
+    pub local_report: Option<Arc<LocalRemeshReport>>,
+    pub audit_report: Option<Arc<AuditReport>>,
+    pub fair_report: Option<Arc<FairReport>>,
+    pub stabilize_report: Option<Arc<StabilizeReport>>,
 }
 
 impl Default for AssetState {
@@ -471,6 +577,11 @@ impl AssetState {
             uv_report: None,
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         }
     }
 }

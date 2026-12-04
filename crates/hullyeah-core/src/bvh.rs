@@ -60,6 +60,17 @@ struct BvhNode {
     count: usize,
 }
 
+/// Split self-intersection counts separating within-shell defects from cross-component overlaps.
+#[derive(Debug, Clone, Default)]
+pub struct SelfIntersectionSplit {
+    pub total_pairs: usize,
+    pub within_pairs: usize,
+    pub cross_pairs: usize,
+    pub intersecting_faces: usize,
+    /// Unique unordered `(comp_a, comp_b)` component pairs that interpenetrate (links contact graph).
+    pub cross_edges: Vec<(usize, usize)>,
+}
+
 pub struct TriBvh {
     tris: Vec<BvhTri>,
     nodes: Vec<BvhNode>,
@@ -127,6 +138,175 @@ impl TriBvh {
             .enumerate()
             .filter_map(|(i, b)| if b { Some(i) } else { None })
             .collect()
+    }
+
+    /// Split non-adjacent self-intersections into within-component vs. cross-component pairs,
+    /// also returning unique `(comp_a, comp_b)` piercing edges for the spatial contact graph.
+    pub fn count_self_intersections_split(
+        &self,
+        mesh: &Mesh,
+        tri_comp: &[usize],
+        max_limit: usize,
+    ) -> SelfIntersectionSplit {
+        let mut out = SelfIntersectionSplit::default();
+        if self.nodes.is_empty() || mesh.tris.len() < 2 || tri_comp.len() != mesh.tris.len() {
+            return out;
+        }
+        let mut hit = vec![false; mesh.tris.len()];
+        let mut stack_buf: Vec<usize> = Vec::with_capacity(128);
+        let mut cross_edges: Vec<(usize, usize)> = Vec::new();
+
+        'outer: for (ti, &t1) in mesh.tris.iter().enumerate() {
+            let a0 = mesh.verts[t1[0]];
+            let a1 = mesh.verts[t1[1]];
+            let a2 = mesh.verts[t1[2]];
+            let mut bb = Aabb::empty();
+            bb.expand(a0);
+            bb.expand(a1);
+            bb.expand(a2);
+            let ca = tri_comp[ti];
+
+            stack_buf.clear();
+            stack_buf.push(0);
+            while let Some(ni) = stack_buf.pop() {
+                let node = &self.nodes[ni];
+                if !aabb_overlaps(&node.aabb, &bb) {
+                    continue;
+                }
+                if node.count > 0 {
+                    for bt in &self.tris[node.start..node.start + node.count] {
+                        let tj = bt.tri_idx;
+                        if tj <= ti || !aabb_overlaps(&bt.aabb, &bb) {
+                            continue;
+                        }
+                        let t2 = mesh.tris[tj];
+                        if t1[0] == t2[0]
+                            || t1[0] == t2[1]
+                            || t1[0] == t2[2]
+                            || t1[1] == t2[0]
+                            || t1[1] == t2[1]
+                            || t1[1] == t2[2]
+                            || t1[2] == t2[0]
+                            || t1[2] == t2[1]
+                            || t1[2] == t2[2]
+                        {
+                            continue;
+                        }
+                        if tri_tri_intersect_strict(a0, a1, a2, bt.v0, bt.v1, bt.v2) {
+                            out.total_pairs += 1;
+                            hit[ti] = true;
+                            hit[tj] = true;
+                            let cb = tri_comp[tj];
+                            if ca == cb {
+                                out.within_pairs += 1;
+                            } else {
+                                out.cross_pairs += 1;
+                                let edge = if ca < cb { (ca, cb) } else { (cb, ca) };
+                                cross_edges.push(edge);
+                            }
+                            if max_limit > 0 && out.total_pairs >= max_limit {
+                                break 'outer;
+                            }
+                        }
+                    }
+                } else {
+                    stack_buf.push(node.left);
+                    stack_buf.push(node.right);
+                }
+            }
+        }
+        cross_edges.sort_unstable();
+        cross_edges.dedup();
+        out.intersecting_faces = hit.into_iter().filter(|&b| b).count();
+        out.cross_edges = cross_edges;
+        out
+    }
+
+    /// Bounded closest-point search returning `(other_comp, dist_sq)` for any triangle belonging to
+    /// a different component (`tri_comp[ti] != my_comp`) within `max_dist_sq`.
+    pub fn closest_point_other_comp(
+        &self,
+        p: Vec3,
+        my_comp: usize,
+        tri_comp: &[usize],
+        max_dist_sq: f64,
+    ) -> Option<(usize, f64)> {
+        if self.nodes.is_empty() || tri_comp.is_empty() {
+            return None;
+        }
+        let mut best_d2 = max_dist_sq;
+        let mut best_comp: Option<usize> = None;
+
+        let mut stack = SmallStack::new(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            if aabb_dist_sq(&node.aabb, p) > best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.tris[node.start..node.start + node.count] {
+                    let c = tri_comp[t.tri_idx];
+                    if c == my_comp {
+                        continue;
+                    }
+                    let (q, _, _, _) = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
+                    let d2 = (q - p).len_sq();
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        best_comp = Some(c);
+                    }
+                }
+            } else {
+                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
+                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                if d_l < d_r {
+                    if d_r <= best_d2 { stack.push(node.right); }
+                    if d_l <= best_d2 { stack.push(node.left); }
+                } else {
+                    if d_l <= best_d2 { stack.push(node.left); }
+                    if d_r <= best_d2 { stack.push(node.right); }
+                }
+            }
+        }
+        best_comp.map(|c| (c, best_d2))
+    }
+
+    /// Exact squared distance from `p` to the closest triangle where `tri_mask[tri_idx]` is true.
+    pub fn closest_dist_sq_in_mask(&self, p: Vec3, tri_mask: &[bool]) -> Option<f64> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_d2 = f64::INFINITY;
+        let mut stack = SmallStack::new(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            if aabb_dist_sq(&node.aabb, p) >= best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.tris[node.start..node.start + node.count] {
+                    if !tri_mask[t.tri_idx] {
+                        continue;
+                    }
+                    let (q, _, _, _) = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
+                    let d2 = (q - p).len_sq();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                    }
+                }
+            } else {
+                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
+                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                if d_l < d_r {
+                    if d_r < best_d2 { stack.push(node.right); }
+                    if d_l < best_d2 { stack.push(node.left); }
+                } else {
+                    if d_l < best_d2 { stack.push(node.left); }
+                    if d_r < best_d2 { stack.push(node.right); }
+                }
+            }
+        }
+        if best_d2.is_finite() { Some(best_d2) } else { None }
     }
 
     fn collect_self_intersections(

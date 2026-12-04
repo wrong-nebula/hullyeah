@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hullyeah_core::io::{
     export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
     export_normal_png, export_obj, export_orm_png, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_urdf, export_usda,
+    export_svg_sheet, export_urdf, export_usda, export_zebra_png,
 };
 use hullyeah_lang::{gbnf_grammar, spec_text, Session};
 
@@ -129,6 +129,7 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
             "urdf" => Ok(export_urdf(&sess.asset, "").into_bytes()),
             "svg" => Ok(export_svg_sheet(&sess.asset).into_bytes()),
             "png" => Ok(export_studio_png(&sess.asset, 760, 560)),
+            "zebra_png" | "zebra" => Ok(export_zebra_png(&sess.asset, 760, 560)),
             "normal_png" | "normal" => export_normal_png(&sess.asset),
             "ao_png" | "ao" => export_ao_png(&sess.asset),
             "orm_png" | "orm" => export_orm_png(&sess.asset),

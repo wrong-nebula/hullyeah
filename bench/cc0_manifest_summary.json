@@ -1,0 +1,22 @@
+{
+  "cc0_sources": [
+    "mintdotgg/free-3d-models",
+    "Touhid-HZ/shooter-asset-library",
+    "codepawl/smithsonian-3d-glb"
+  ],
+  "license": "CC0-1.0",
+  "held_out_test_models": 108,
+  "held_out_test_mb": 96.4,
+  "held_out_test_by_source": {
+    "kenney_quaternius_cc0": 44,
+    "mintdotgg_cc0": 46,
+    "smithsonian_cc0": 18
+  },
+  "streamed_train_models": 340,
+  "streamed_train_by_source": {
+    "kenney_quaternius_cc0": 139,
+    "mintdotgg_cc0": 139,
+    "smithsonian_cc0": 62
+  },
+  "elapsed_s": 783.8
+}

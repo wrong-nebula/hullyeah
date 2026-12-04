@@ -3,7 +3,7 @@ export interface EvalResult {
   text: string;
 }
 
-export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "mjcf" | "xml" | "urdf" | "svg" | "png" | "normal_png" | "ao_png" | "orm_png" | "albedo_png";
+export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "mjcf" | "xml" | "urdf" | "svg" | "png" | "zebra_png" | "normal_png" | "ao_png" | "orm_png" | "albedo_png";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface HullyeahSession {

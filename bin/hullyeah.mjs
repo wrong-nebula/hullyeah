@@ -44,6 +44,7 @@ if (args[0] === "eval") {
     else if (a === "--tscn") outs.tscn = args[++i];
     else if (a === "--draw" || a === "--svg") outs.svg = args[++i];
     else if (a === "--render" || a === "--png") outs.png = args[++i];
+    else if (a === "--zebra") outs.zebra_png = args[++i];
     else if (a === "--normal-map") outs.normal_png = args[++i];
     else if (a === "--ao-map") outs.ao_png = args[++i];
     else if (a === "--albedo-map") outs.albedo_png = args[++i];

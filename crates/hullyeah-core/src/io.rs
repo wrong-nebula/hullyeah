@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
 use crate::bake::{compute_seam_tangents, linear_to_srgb};
+use crate::form::compute_vertex_mean_curvature;
 use crate::math::{Mat4, Vec2, Vec3};
 use crate::mesh::{AssetState, Mesh, PbrMaterial, Texture2D};
 use crate::physics::{compute_physics_report, BodyInertia};
 use crate::png::{decode_png, encode_png_rgb};
+use crate::quad::{quad_uvs_continuous, QuadFace, QuadReport};
 
 /// Auto-detect input mesh format (`"glb"`, `"stl"`, or `"obj"`) from raw bytes / magic headers.
 /// Enables zero-flag Unix stdin streaming (`forma ... | hullyeah eval --in - ...`).
@@ -764,7 +766,8 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     Ok(mesh)
 }
 
-/// Export Wavefront `.obj` (with UVs, `o <part>` multi-part groups, and `usemtl` material groups when present).
+/// Export Wavefront `.obj` (with UVs, native quad+tri faces when `quadrify()` was run,
+/// `o <part>` multi-part groups, and `usemtl` material groups when present).
 pub fn export_obj(asset: &AssetState) -> String {
     let m = &asset.mesh;
     let mut s = String::with_capacity(m.verts.len() * 32 + m.tris.len() * 32);
@@ -777,52 +780,108 @@ pub fn export_obj(asset: &AssetState) -> String {
         let _ = writeln!(s, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z);
     }
     let has_mats = m.has_materials();
-    let mut cur_mat: Option<u16> = None;
-    let mut cur_part: Option<u16> = None;
-    if m.has_uvs() {
+    let has_uvs = m.has_uvs();
+    if has_uvs {
         for uv3 in &m.uvs {
             for uv in uv3 {
                 let _ = writeln!(s, "vt {:.6} {:.6}", uv.x, uv.y);
             }
         }
-        for (ti, &t) in m.tris.iter().enumerate() {
-            if has_parts {
-                let pi = m.tri_part[ti];
-                if cur_part != Some(pi) {
-                    cur_part = Some(pi);
+    }
+
+    let mut cur_mat: Option<u16> = None;
+    let mut cur_part: Option<u16> = None;
+    let emit_groups = |s: &mut String, cur_part: &mut Option<u16>, cur_mat: &mut Option<u16>, part: Option<u16>, mat: Option<u16>| {
+        if has_parts {
+            if let Some(pi) = part {
+                if *cur_part != Some(pi) {
+                    *cur_part = Some(pi);
                     let pname = m.part_names.get(pi as usize).map(|x| x.as_str()).unwrap_or(&m.name);
                     let _ = writeln!(s, "o {pname}");
                 }
             }
-            if has_mats {
-                let mi = m.tri_mat[ti];
-                if cur_mat != Some(mi) {
-                    cur_mat = Some(mi);
+        }
+        if has_mats {
+            if let Some(mi) = mat {
+                if *cur_mat != Some(mi) {
+                    *cur_mat = Some(mi);
                     let mname = m.materials.get(mi as usize).map(|x| x.name.as_str()).unwrap_or("asset_pbr");
                     let _ = writeln!(s, "usemtl {mname}");
                 }
             }
+        }
+    };
+
+    if let Some(qr) = asset.quad_report.as_deref().filter(|q| q.source_tris == m.tris.len()) {
+        enum ObjPoly {
+            Quad([usize; 4], [(usize, u8); 4], Option<u16>, Option<u16>),
+            Tri(usize, Option<u16>, Option<u16>),
+        }
+        let mut polys: Vec<ObjPoly> = Vec::with_capacity(qr.total_faces());
+        for q in &qr.quads {
+            if has_uvs && !quad_uvs_continuous(m, q) {
+                polys.push(ObjPoly::Tri(q.src_tris[0], q.mat, q.part));
+                polys.push(ObjPoly::Tri(q.src_tris[1], q.mat, q.part));
+            } else {
+                polys.push(ObjPoly::Quad(q.verts, q.uv_corners, q.mat, q.part));
+            }
+        }
+        for &ti in &qr.residual_tris {
+            let mat = if has_mats { Some(m.tri_mat[ti]) } else { None };
+            let part = if has_parts { Some(m.tri_part[ti]) } else { None };
+            polys.push(ObjPoly::Tri(ti, mat, part));
+        }
+        if has_parts || has_mats {
+            polys.sort_by_key(|p| match p {
+                ObjPoly::Quad(_, _, mat, part) | ObjPoly::Tri(_, mat, part) => (*part, *mat),
+            });
+        }
+        for poly in polys {
+            match poly {
+                ObjPoly::Quad(v, uvc, mat, part) => {
+                    emit_groups(&mut s, &mut cur_part, &mut cur_mat, part, mat);
+                    if has_uvs {
+                        let u0 = uvc[0].0 * 3 + uvc[0].1 as usize + 1;
+                        let u1 = uvc[1].0 * 3 + uvc[1].1 as usize + 1;
+                        let u2 = uvc[2].0 * 3 + uvc[2].1 as usize + 1;
+                        let u3 = uvc[3].0 * 3 + uvc[3].1 as usize + 1;
+                        let _ = writeln!(
+                            s,
+                            "f {}/{} {}/{} {}/{} {}/{}",
+                            v[0] + 1, u0, v[1] + 1, u1, v[2] + 1, u2, v[3] + 1, u3
+                        );
+                    } else {
+                        let _ = writeln!(s, "f {} {} {} {}", v[0] + 1, v[1] + 1, v[2] + 1, v[3] + 1);
+                    }
+                }
+                ObjPoly::Tri(ti, mat, part) => {
+                    emit_groups(&mut s, &mut cur_part, &mut cur_mat, part, mat);
+                    let t = m.tris[ti];
+                    if has_uvs {
+                        let u0 = ti * 3 + 1;
+                        let _ = writeln!(s, "f {}/{} {}/{} {}/{}", t[0] + 1, u0, t[1] + 1, u0 + 1, t[2] + 1, u0 + 2);
+                    } else {
+                        let _ = writeln!(s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
+                    }
+                }
+            }
+        }
+        return s;
+    }
+
+    if has_uvs {
+        for (ti, &t) in m.tris.iter().enumerate() {
+            let part = if has_parts { Some(m.tri_part[ti]) } else { None };
+            let mat = if has_mats { Some(m.tri_mat[ti]) } else { None };
+            emit_groups(&mut s, &mut cur_part, &mut cur_mat, part, mat);
             let u0 = ti * 3 + 1;
             let _ = writeln!(s, "f {}/{} {}/{} {}/{}", t[0] + 1, u0, t[1] + 1, u0 + 1, t[2] + 1, u0 + 2);
         }
     } else {
         for (ti, &t) in m.tris.iter().enumerate() {
-            if has_parts {
-                let pi = m.tri_part[ti];
-                if cur_part != Some(pi) {
-                    cur_part = Some(pi);
-                    let pname = m.part_names.get(pi as usize).map(|x| x.as_str()).unwrap_or(&m.name);
-                    let _ = writeln!(s, "o {pname}");
-                }
-            }
-            if has_mats {
-                let mi = m.tri_mat[ti];
-                if cur_mat != Some(mi) {
-                    cur_mat = Some(mi);
-                    let mname = m.materials.get(mi as usize).map(|x| x.name.as_str()).unwrap_or("asset_pbr");
-                    let _ = writeln!(s, "usemtl {mname}");
-                }
-            }
+            let part = if has_parts { Some(m.tri_part[ti]) } else { None };
+            let mat = if has_mats { Some(m.tri_mat[ti]) } else { None };
+            emit_groups(&mut s, &mut cur_part, &mut cur_mat, part, mat);
             let _ = writeln!(s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
         }
     }
@@ -1291,6 +1350,103 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
     glb
 }
 
+fn extract_part_mesh_and_quads(m: &Mesh, qr: &QuadReport, part_id: u16) -> (Mesh, Option<QuadReport>) {
+    let pname = m
+        .part_names
+        .get(part_id as usize)
+        .cloned()
+        .unwrap_or_else(|| format!("{}_p{}", m.name, part_id));
+    let mut sub = Mesh::new(pname);
+    sub.albedo_tex = m.albedo_tex.clone();
+    sub.materials = m.materials.clone();
+    let keep_uvs = m.has_uvs();
+    let keep_colors = m.has_colors();
+    let keep_mats = m.has_materials();
+    let mut v_remap = vec![usize::MAX; m.verts.len()];
+    let mut t_remap = vec![usize::MAX; m.tris.len()];
+
+    for (ti, &t) in m.tris.iter().enumerate() {
+        if m.has_parts() && m.tri_part[ti] != part_id {
+            continue;
+        }
+        let mut nt = [0usize; 3];
+        for k in 0..3 {
+            let vi = t[k];
+            if v_remap[vi] == usize::MAX {
+                v_remap[vi] = sub.verts.len();
+                sub.verts.push(m.verts[vi]);
+                if keep_colors {
+                    sub.colors.push(m.colors[vi]);
+                }
+            }
+            nt[k] = v_remap[vi];
+        }
+        t_remap[ti] = sub.tris.len();
+        sub.tris.push(nt);
+        if keep_uvs {
+            sub.uvs.push(m.uvs[ti]);
+        }
+        if keep_mats {
+            sub.tri_mat.push(m.tri_mat[ti]);
+        }
+    }
+
+    let mut quads = Vec::new();
+    for q in &qr.quads {
+        if q.part != Some(part_id) {
+            continue;
+        }
+        let nt0 = t_remap[q.src_tris[0]];
+        let nt1 = t_remap[q.src_tris[1]];
+        if nt0 == usize::MAX || nt1 == usize::MAX {
+            continue;
+        }
+        let nv = [
+            v_remap[q.verts[0]],
+            v_remap[q.verts[1]],
+            v_remap[q.verts[2]],
+            v_remap[q.verts[3]],
+        ];
+        if nv.contains(&usize::MAX) {
+            continue;
+        }
+        let nuv = [
+            (t_remap[q.uv_corners[0].0], q.uv_corners[0].1),
+            (t_remap[q.uv_corners[1].0], q.uv_corners[1].1),
+            (t_remap[q.uv_corners[2].0], q.uv_corners[2].1),
+            (t_remap[q.uv_corners[3].0], q.uv_corners[3].1),
+        ];
+        quads.push(QuadFace {
+            verts: nv,
+            src_tris: [nt0, nt1],
+            uv_corners: nuv,
+            mat: q.mat,
+            part: None,
+        });
+    }
+    let mut residual_tris = Vec::new();
+    for &ti in &qr.residual_tris {
+        if ti < t_remap.len() && t_remap[ti] != usize::MAX {
+            residual_tris.push(t_remap[ti]);
+        }
+    }
+    let sub_qr = QuadReport {
+        source_tris: sub.tris.len(),
+        quad_tri_ratio: if sub.tris.is_empty() { 0.0 } else { (2 * quads.len()) as f64 / sub.tris.len() as f64 },
+        quad_face_ratio: {
+            let tf = quads.len() + residual_tris.len();
+            if tf == 0 { 0.0 } else { quads.len() as f64 / tf as f64 }
+        },
+        quads,
+        residual_tris,
+        mean_angle_dev_deg: qr.mean_angle_dev_deg,
+        angle_outliers_pct: qr.angle_outliers_pct,
+        mean_dihedral_deg: qr.mean_dihedral_deg,
+        non_manifold_edges: qr.non_manifold_edges,
+    };
+    (sub, Some(sub_qr))
+}
+
 /// Export pure-Rust OpenUSD `.usda` with visual `UsdGeomMesh` + `primvars:st` UVs
 /// and `UsdPhysics.CollisionAPI` (`convexHull`) prims for Unreal Engine 5 & Godot 4.
 pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
@@ -1361,7 +1517,7 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
         }
     };
 
-    let write_usd_mesh = |out: &mut String, indent: &str, prim_name: &str, mesh_ref: &Mesh| {
+    let write_usd_mesh = |out: &mut String, indent: &str, prim_name: &str, mesh_ref: &Mesh, quad_opt: Option<&QuadReport>| {
         let _ = writeln!(out, "{indent}def Mesh \"{prim_name}\"\n{indent}{{");
         let sub_used_mats: Vec<u16> = if mesh_ref.has_materials() {
             let mut u = Vec::new();
@@ -1378,23 +1534,94 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
             let mprim = &usd_mat_map[&sub_used_mats[0]];
             let _ = writeln!(out, "{indent}    rel material:binding = </Asset/Materials/{mprim}>");
         }
-        let counts = vec!["3"; mesh_ref.tris.len()].join(", ");
-        let _ = writeln!(out, "{indent}    int[] faceVertexCounts = [{counts}]");
-        let idxs: Vec<String> = mesh_ref.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
-        let _ = writeln!(out, "{indent}    int[] faceVertexIndices = [{}]", idxs.join(", "));
-        let pts: Vec<String> = mesh_ref.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
-        let _ = writeln!(out, "{indent}    point3f[] points = [{}]", pts.join(", "));
-        if mesh_ref.has_uvs() {
-            let uvs: Vec<String> = mesh_ref.uvs.iter().flat_map(|u3| u3.iter()).map(|u| format!("({:.4}, {:.4})", u.x, u.y)).collect();
-            let _ = writeln!(out, "{indent}    texCoord2f[] primvars:st = [{}] (\n{indent}        interpolation = \"faceVarying\"\n{indent}    )", uvs.join(", "));
-        }
-        if sub_used_mats.len() > 1 {
-            let mut by_mat: BTreeMap<u16, Vec<String>> = BTreeMap::new();
-            for (ti, &mi) in mesh_ref.tri_mat.iter().enumerate() {
-                if usd_mat_map.contains_key(&mi) {
-                    by_mat.entry(mi).or_default().push(ti.to_string());
+
+        let has_uvs = mesh_ref.has_uvs();
+        let has_mats = mesh_ref.has_materials();
+        let mut by_mat: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+
+        if let Some(qr) = quad_opt.filter(|q| q.source_tris == mesh_ref.tris.len()) {
+            let mut counts: Vec<&str> = Vec::with_capacity(qr.total_faces());
+            let mut idxs: Vec<String> = Vec::with_capacity(qr.quads.len() * 4 + qr.residual_tris.len() * 3);
+            let mut uvs: Vec<String> = if has_uvs {
+                Vec::with_capacity(qr.quads.len() * 4 + qr.residual_tris.len() * 3)
+            } else {
+                Vec::new()
+            };
+            let mut face_idx = 0usize;
+            let mut extra_tris: Vec<usize> = Vec::new();
+
+            for q in &qr.quads {
+                if has_uvs && !quad_uvs_continuous(mesh_ref, q) {
+                    extra_tris.push(q.src_tris[0]);
+                    extra_tris.push(q.src_tris[1]);
+                } else {
+                    counts.push("4");
+                    for &vi in &q.verts {
+                        idxs.push(vi.to_string());
+                    }
+                    if has_uvs {
+                        for &(ti, ci) in &q.uv_corners {
+                            let u = mesh_ref.uvs[ti][ci as usize];
+                            uvs.push(format!("({:.4}, {:.4})", u.x, u.y));
+                        }
+                    }
+                    if sub_used_mats.len() > 1 {
+                        if let Some(mi) = q.mat {
+                            if usd_mat_map.contains_key(&mi) {
+                                by_mat.entry(mi).or_default().push(face_idx.to_string());
+                            }
+                        }
+                    }
+                    face_idx += 1;
                 }
             }
+            for ti in extra_tris.into_iter().chain(qr.residual_tris.iter().copied()) {
+                let t = mesh_ref.tris[ti];
+                counts.push("3");
+                idxs.push(t[0].to_string());
+                idxs.push(t[1].to_string());
+                idxs.push(t[2].to_string());
+                if has_uvs {
+                    for u in &mesh_ref.uvs[ti] {
+                        uvs.push(format!("({:.4}, {:.4})", u.x, u.y));
+                    }
+                }
+                if sub_used_mats.len() > 1 && has_mats {
+                    let mi = mesh_ref.tri_mat[ti];
+                    if usd_mat_map.contains_key(&mi) {
+                        by_mat.entry(mi).or_default().push(face_idx.to_string());
+                    }
+                }
+                face_idx += 1;
+            }
+
+            let _ = writeln!(out, "{indent}    int[] faceVertexCounts = [{}]", counts.join(", "));
+            let _ = writeln!(out, "{indent}    int[] faceVertexIndices = [{}]", idxs.join(", "));
+            let pts: Vec<String> = mesh_ref.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
+            let _ = writeln!(out, "{indent}    point3f[] points = [{}]", pts.join(", "));
+            if has_uvs {
+                let _ = writeln!(out, "{indent}    texCoord2f[] primvars:st = [{}] (\n{indent}        interpolation = \"faceVarying\"\n{indent}    )", uvs.join(", "));
+            }
+        } else {
+            let counts = vec!["3"; mesh_ref.tris.len()].join(", ");
+            let _ = writeln!(out, "{indent}    int[] faceVertexCounts = [{counts}]");
+            let idxs: Vec<String> = mesh_ref.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
+            let _ = writeln!(out, "{indent}    int[] faceVertexIndices = [{}]", idxs.join(", "));
+            let pts: Vec<String> = mesh_ref.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
+            let _ = writeln!(out, "{indent}    point3f[] points = [{}]", pts.join(", "));
+            if has_uvs {
+                let uvs: Vec<String> = mesh_ref.uvs.iter().flat_map(|u3| u3.iter()).map(|u| format!("({:.4}, {:.4})", u.x, u.y)).collect();
+                let _ = writeln!(out, "{indent}    texCoord2f[] primvars:st = [{}] (\n{indent}        interpolation = \"faceVarying\"\n{indent}    )", uvs.join(", "));
+            }
+            if sub_used_mats.len() > 1 {
+                for (ti, &mi) in mesh_ref.tri_mat.iter().enumerate() {
+                    if usd_mat_map.contains_key(&mi) {
+                        by_mat.entry(mi).or_default().push(ti.to_string());
+                    }
+                }
+            }
+        }
+        if sub_used_mats.len() > 1 {
             for (mi, faces) in by_mat {
                 let mprim = &usd_mat_map[&mi];
                 let _ = write!(
@@ -1444,8 +1671,13 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
     };
 
     if part_ids.len() > 1 {
+        let valid_qr = asset.quad_report.as_deref().filter(|q| q.source_tris == m.tris.len());
         for (idx, &pid) in part_ids.iter().enumerate() {
-            let sub = m.extract_part_mesh(pid);
+            let (sub, sub_qr) = if let Some(qr) = valid_qr {
+                extract_part_mesh_and_quads(m, qr, pid)
+            } else {
+                (m.extract_part_mesh(pid), None)
+            };
             let pprim = sanitize_usd(&sub.name, idx);
             if let Some(p_bi) = phys_arc.parts.iter().find(|p| p.name == sub.name) {
                 let _ = writeln!(
@@ -1456,7 +1688,7 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
             } else {
                 let _ = writeln!(s, "    def Xform \"{pprim}\"\n    {{");
             }
-            write_usd_mesh(&mut s, "        ", "Visual", &sub);
+            write_usd_mesh(&mut s, "        ", "Visual", &sub, sub_qr.as_ref());
             if per_part_hulls {
                 if let Some(ref hr) = asset.hull_report {
                     let phulls: Vec<_> = hr
@@ -1489,7 +1721,7 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
             s.push_str("    }\n");
         }
     } else {
-        write_usd_mesh(&mut s, "    ", "Visual", m);
+        write_usd_mesh(&mut s, "    ", "Visual", m, asset.quad_report.as_deref());
         write_usd_mass(&mut s, "    ", &phys_arc.total);
     }
 
@@ -1921,11 +2153,354 @@ pub fn export_urdf(asset: &AssetState, mesh_prefix: &str) -> String {
 /// Export crisp 2×2 4-View Studio PNG (zero GPU, zero deps):
 /// Top-Left: Conditioned Visual Mesh Iso | Top-Right: Color-Coded Convex Collision Hulls Iso
 /// Bottom-Left: Front Elevation Profile   | Bottom-Right: Packed UV Atlas `[0, 1]^2`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StudioLens {
+    StudioClay,
+    Zebra,
+    ContactAo,
+    CurvatureH,
+}
+
+/// Compute crease-aware smooth corner normals (`[n0, n1, n2]` per triangle):
+/// faces sharing a vertex are averaged only when `dot(n_f, n_other) >= crease_cos` (e.g. cos(42°)).
+fn compute_crease_corner_normals(verts: &[Vec3], tris: &[[usize; 3]], crease_cos: f64) -> Vec<[Vec3; 3]> {
+    let mut f_norms: Vec<Vec3> = Vec::with_capacity(tris.len());
+    let mut f_areas: Vec<f64> = Vec::with_capacity(tris.len());
+    let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+
+    for (fi, &t) in tris.iter().enumerate() {
+        let cr = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
+        let l = cr.len();
+        f_norms.push(if l > 1e-15 { cr / l } else { Vec3::new(0.0, 0.0, 1.0) });
+        f_areas.push(0.5 * l);
+        v_tris[t[0]].push(fi);
+        v_tris[t[1]].push(fi);
+        v_tris[t[2]].push(fi);
+    }
+
+    let mut out = Vec::with_capacity(tris.len());
+    for (fi, &t) in tris.iter().enumerate() {
+        let nf = f_norms[fi];
+        let mut cn = [nf; 3];
+        for k in 0..3 {
+            let mut acc = Vec3::ZERO;
+            for &nb in &v_tris[t[k]] {
+                if f_norms[nb].dot(nf) >= crease_cos {
+                    acc = acc + f_norms[nb] * f_areas[nb].max(1e-12);
+                }
+            }
+            let l = acc.len();
+            cn[k] = if l > 1e-15 { acc / l } else { nf };
+        }
+        out.push(cn);
+    }
+    out
+}
+
+#[inline]
+fn sinc_pi(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+/// Software G-buffer rasterizer + 3-point Oren-Nayar studio clay / SSAO / cavity / Zebra / Curvature shader.
+#[allow(clippy::too_many_arguments)]
+fn render_panel_gbuffer(
+    rgb: &mut [u8],
+    full_w: usize,
+    vx0: usize,
+    vy0: usize,
+    vw: usize,
+    vh: usize,
+    bb: crate::math::Aabb,
+    verts: &[Vec3],
+    tris: &[[usize; 3]],
+    corner_norms: &[[Vec3; 3]],
+    vert_h_norm: Option<&[f64]>,
+    tri_albedos: Option<&[[f32; 3]]>,
+    default_albedo: [f32; 3],
+    forward: Vec3,
+    up_hint: Vec3,
+    lens: StudioLens,
+) {
+    if vw == 0 || vh == 0 || tris.is_empty() {
+        return;
+    }
+    let center = bb.center();
+    let diag = bb.diagonal().max(1e-5);
+    let right = forward.cross(up_hint).norm();
+    let up = right.cross(forward).norm();
+
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &x in &[bb.min.x, bb.max.x] {
+        for &y in &[bb.min.y, bb.max.y] {
+            for &z in &[bb.min.z, bb.max.z] {
+                let d = Vec3::new(x, y, z) - center;
+                let u = d.dot(right);
+                let v = d.dot(up);
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+        }
+    }
+    let scale = ((vw as f64 * 0.80) / (max_u - min_u).max(1e-4))
+        .min((vh as f64 * 0.80) / (max_v - min_v).max(1e-4));
+    let mid_u = 0.5 * (min_u + max_u);
+    let mid_v = 0.5 * (min_v + max_v);
+
+    let project = |p: Vec3| -> (f64, f64, f64) {
+        let d = p - center;
+        (
+            vw as f64 * 0.5 + (d.dot(right) - mid_u) * scale,
+            vh as f64 * 0.5 - (d.dot(up) - mid_v) * scale,
+            d.dot(forward),
+        )
+    };
+
+    let npix = vw * vh;
+    let mut depth = vec![f32::INFINITY; npix];
+    let mut g_norm = vec![[0.0_f32; 3]; npix];
+    let mut g_wz = vec![0.0_f32; npix];
+    let mut g_h = vec![0.0_f32; npix];
+    let mut g_alb = vec![default_albedo; npix];
+
+    for (ti, &t) in tris.iter().enumerate() {
+        let a = verts[t[0]];
+        let b = verts[t[1]];
+        let c = verts[t[2]];
+        let fn_v = (b - a).cross(c - a);
+        let fn_l = fn_v.len();
+        if fn_l <= 1e-15 {
+            continue;
+        }
+        let fn_u = fn_v / fn_l;
+        if fn_u.dot(forward) > 0.10 {
+            continue;
+        }
+        let p0 = project(a);
+        let p1 = project(b);
+        let p2 = project(c);
+        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
+        if area.abs() < 1e-5 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+
+        let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as usize;
+        let max_x = p0.0.max(p1.0).max(p2.0).ceil().min((vw - 1) as f64) as usize;
+        let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as usize;
+        let max_y = p0.1.max(p1.1).max(p2.1).ceil().min((vh - 1) as f64) as usize;
+
+        let cn = corner_norms[ti];
+        let (h0, h1, h2) = match vert_h_norm {
+            Some(hv) => (hv[t[0]], hv[t[1]], hv[t[2]]),
+            None => (0.0, 0.0, 0.0),
+        };
+        let alb = tri_albedos.map(|arr| arr[ti]).unwrap_or(default_albedo);
+
+        for py in min_y..=max_y {
+            let fy = py as f64 + 0.5;
+            for px in min_x..=max_x {
+                let fx = px as f64 + 0.5;
+                let w0 = ((p1.0 - fx) * (p2.1 - fy) - (p1.1 - fy) * (p2.0 - fx)) * inv_area;
+                let w1 = ((p2.0 - fx) * (p0.1 - fy) - (p2.1 - fy) * (p0.0 - fx)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let z = (w0 * p0.2 + w1 * p1.2 + w2 * p2.2) as f32;
+                let idx = py * vw + px;
+                if z < depth[idx] {
+                    depth[idx] = z;
+                    let n = (cn[0] * w0 + cn[1] * w1 + cn[2] * w2).norm();
+                    g_norm[idx] = [n.x as f32, n.y as f32, n.z as f32];
+                    g_wz[idx] = (w0 * a.z + w1 * b.z + w2 * c.z) as f32;
+                    g_h[idx] = (w0 * h0 + w1 * h1 + w2 * h2) as f32;
+                    g_alb[idx] = alb;
+                }
+            }
+        }
+    }
+
+    // Precompute phase buffer for Nyquist-antialiased Zebra stripes
+    let view = forward * -1.0;
+    let zebra_axis = (up * 0.72 + right * 0.55 + forward * 0.18).norm();
+    let zebra_phase: Vec<f32> = if lens == StudioLens::Zebra {
+        let mut ph = vec![0.0_f32; npix];
+        for idx in 0..npix {
+            if depth[idx].is_finite() {
+                let mut n = Vec3::new(g_norm[idx][0] as f64, g_norm[idx][1] as f64, g_norm[idx][2] as f64);
+                let mut ndv = n.dot(view);
+                if ndv < 0.0 {
+                    n = n * -1.0;
+                    ndv = -ndv;
+                }
+                let refl = n * (2.0 * ndv) - view;
+                ph[idx] = (16.0 * std::f64::consts::PI * refl.dot(zebra_axis)) as f32;
+            }
+        }
+        ph
+    } else {
+        Vec::new()
+    };
+
+    // 12-tap golden-angle horizon SSAO constants (adapted from FORM-TASTE lighting.py)
+    let world_radius = (0.11 * diag).max(1e-4);
+    let radius_px = (world_radius * scale).clamp(3.0, 18.0);
+    let inv_scale = 1.0 / scale.max(1e-6);
+    let mut taps = [(0.0_f64, 0.0_f64); 12];
+    for (k, tap) in taps.iter_mut().enumerate() {
+        let ang = (k as f64) * 2.399963229728653;
+        let r = radius_px * (((k as f64) + 0.5) / 12.0).sqrt();
+        *tap = ((r * ang.cos()).round(), (r * ang.sin()).round());
+    }
+
+    // 3-point camera-anchored gallery lights (warm key, cool sky fill, crisp rim)
+    let l_key = (right * 0.58 + up * 0.52 - forward * 0.63).norm();
+    let l_fill = (right * -0.72 + up * 0.35 - forward * 0.60).norm();
+    let l_rim = (right * -0.25 + up * 0.45 + forward * 0.86).norm();
+    let lights = [
+        (l_key, 2.2_f64, [1.0_f64, 244.0 / 255.0, 232.0 / 255.0]),
+        (l_fill, 0.75_f64, [220.0 / 255.0, 232.0 / 255.0, 245.0 / 255.0]),
+        (l_rim, 1.35_f64, [1.0_f64, 1.0, 1.0]),
+    ];
+    let r2 = 0.78_f64 * 0.78;
+    let on_a = 1.0 - 0.5 * r2 / (r2 + 0.33);
+    let on_b = 0.45 * r2 / (r2 + 0.09);
+    let z_min = bb.min.z;
+
+    for py in 0..vh {
+        for px in 0..vw {
+            let idx = py * vw + px;
+            let d0 = depth[idx];
+            if !d0.is_finite() {
+                continue;
+            }
+            let mut n = Vec3::new(g_norm[idx][0] as f64, g_norm[idx][1] as f64, g_norm[idx][2] as f64);
+            let mut ndv = n.dot(view);
+            if ndv < 0.0 {
+                n = n * -1.0;
+                ndv = -ndv;
+            }
+            let ndv = ndv.clamp(0.0, 1.0);
+
+            // Screen-space 12-tap horizon SSAO + ground-plane contact occlusion
+            let mut occ = 0.0_f64;
+            for &(dx, dy) in &taps {
+                let ix = (px as isize + dx as isize).clamp(0, (vw - 1) as isize) as usize;
+                let iy = (py as isize + dy as isize).clamp(0, (vh - 1) as isize) as usize;
+                let d_nb = depth[iy * vw + ix];
+                if !d_nb.is_finite() {
+                    continue;
+                }
+                let du = (ix as f64 - px as f64) * inv_scale;
+                let dv = (py as f64 - iy as f64) * inv_scale;
+                let dz = (d_nb - d0) as f64;
+                let delta = right * du + up * dv + forward * dz;
+                let dist = delta.len();
+                if dist > 1e-7 && dist < world_radius {
+                    let cos_h = delta.dot(n) / dist;
+                    if cos_h > 0.04 {
+                        occ += (cos_h - 0.04) * (1.0 - dist / world_radius);
+                    }
+                }
+            }
+            let ssao = (1.0 - 3.6 * occ / 12.0).clamp(0.30, 1.0);
+            let ground_h = (g_wz[idx] as f64 - z_min).max(0.0);
+            let floor_vis = 1.0 - 0.55 * (-ground_h / (0.10 * diag)).exp() * 0.5 * (1.0 - n.z).clamp(0.0, 2.0);
+            let ao = (ssao * floor_vis).clamp(0.22, 1.0);
+            let h_val = g_h[idx] as f64;
+            let cavity = (1.0 - 0.35 * (-h_val).max(0.0)).clamp(0.55, 1.0);
+
+            let lin = match lens {
+                StudioLens::StudioClay => {
+                    let mut diff = [0.0_f64; 3];
+                    for (l, inten, col) in &lights {
+                        let nl = n.dot(*l).max(0.0);
+                        if nl <= 0.0 {
+                            continue;
+                        }
+                        let az = (view.dot(*l) - nl * ndv).max(0.0);
+                        let resp = nl * (on_a + on_b * az / ndv.max(nl).max(1e-6));
+                        let k = inten * resp / std::f64::consts::PI;
+                        diff[0] += k * col[0];
+                        diff[1] += k * col[1];
+                        diff[2] += k * col[2];
+                    }
+                    let fres = 0.14 * (1.0 - ndv).powi(4);
+                    let alb = g_alb[idx];
+                    let mut out_c = [0.0_f64; 3];
+                    for c in 0..3 {
+                        let v = (alb[c] as f64) * (0.24 * ao + 1.45 * diff[c] * (0.58 + 0.42 * ao)) * cavity + fres;
+                        out_c[c] = v / (1.0 + 0.28 * v);
+                    }
+                    out_c
+                }
+                StudioLens::Zebra => {
+                    let ph = zebra_phase[idx] as f64;
+                    let gx = if px > 0 && px + 1 < vw && depth[idx - 1].is_finite() && depth[idx + 1].is_finite() {
+                        0.5 * (zebra_phase[idx + 1] - zebra_phase[idx - 1]) as f64
+                    } else {
+                        0.0
+                    };
+                    let gy = if py > 0 && py + 1 < vh && depth[idx - vw].is_finite() && depth[idx + vw].is_finite() {
+                        0.5 * (zebra_phase[idx + vw] - zebra_phase[idx - vw]) as f64
+                    } else {
+                        0.0
+                    };
+                    let contrast = sinc_pi((gx / (2.0 * std::f64::consts::PI)).clamp(-1.0, 1.0))
+                        * sinc_pi((gy / (2.0 * std::f64::consts::PI)).clamp(-1.0, 1.0));
+                    let raw = (0.5 + 1.6 * ph.cos()).clamp(0.0, 1.0);
+                    let stripe = 0.5 + contrast * (raw - 0.5);
+                    let v = (0.028 + 0.85 * stripe) * (0.55 + 0.45 * ao);
+                    [v, v, v]
+                }
+                StudioLens::ContactAo => {
+                    let v = 0.78 * ao.powf(2.2) * cavity;
+                    [v, v * 0.985, v * 0.96]
+                }
+                StudioLens::CurvatureH => {
+                    let t = (h_val * 0.35).clamp(-1.0, 1.0);
+                    let mid = [0.68, 0.65, 0.60];
+                    let base = if t < 0.0 {
+                        let s = -t;
+                        [mid[0] * (1.0 - s) + 0.08 * s, mid[1] * (1.0 - s) + 0.26 * s, mid[2] * (1.0 - s) + 0.72 * s]
+                    } else {
+                        let s = t;
+                        [mid[0] * (1.0 - s) + 0.76 * s, mid[1] * (1.0 - s) + 0.16 * s, mid[2] * (1.0 - s) + 0.09 * s]
+                    };
+                    let shade = 0.30 + 0.62 * n.dot(l_key).max(0.0) + 0.20 * n.dot(l_fill).max(0.0);
+                    [base[0] * shade * (0.55 + 0.45 * ao), base[1] * shade * (0.55 + 0.45 * ao), base[2] * shade * (0.55 + 0.45 * ao)]
+                }
+            };
+
+            let o = ((vy0 + py) * full_w + (vx0 + px)) * 3;
+            rgb[o] = (linear_to_srgb(lin[0]) * 255.0).clamp(0.0, 255.0) as u8;
+            rgb[o + 1] = (linear_to_srgb(lin[1]) * 255.0).clamp(0.0, 255.0) as u8;
+            rgb[o + 2] = (linear_to_srgb(lin[2]) * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Export crisp 2×2 4-View Warm Studio Clay PNG (zero GPU, zero deps):
+/// Smooth crease-aware normals + 3-point Oren-Nayar lighting + 12-tap horizon SSAO + cavity darkening.
+/// Top-Left: Conditioned Visual Mesh Iso | Top-Right: Color-Coded Convex Hulls (or Zebra Stripes)
+/// Bottom-Left: Front Elevation Profile   | Bottom-Right: Packed UV Atlas `[0, 1]^2`
 pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec<u8> {
     let mut rgb = vec![0u8; width * height * 3];
     for y in 0..height {
         let t = y as f32 / height.max(1) as f32;
-        let bg = [(16.0 + 8.0 * (1.0 - t)) as u8, (20.0 + 10.0 * (1.0 - t)) as u8, (28.0 + 12.0 * (1.0 - t)) as u8];
+        let bg = [(18.0 + 10.0 * (1.0 - t)) as u8, (21.0 + 11.0 * (1.0 - t)) as u8, (27.0 + 12.0 * (1.0 - t)) as u8];
         for x in 0..width {
             let o = (y * width + x) * 3;
             rgb[o] = bg[0]; rgb[o + 1] = bg[1]; rgb[o + 2] = bg[2];
@@ -1939,120 +2514,100 @@ pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec
 
     let hw = width / 2;
     let hh = height / 2;
-    let mut zbuf = vec![f64::INFINITY; width * height];
-    let center = bb.center();
-    let light_dir = Vec3::new(-0.45, -0.35, 0.82).norm();
+    let diag = bb.diagonal().max(1e-5);
+    let r_scale = 0.5 * diag;
+    let crease_cos = 42.0_f64.to_radians().cos();
+    let mesh_norms = compute_crease_corner_normals(&asset.mesh.verts, &asset.mesh.tris, crease_cos);
+    let vert_h_norm: Vec<f64> = compute_vertex_mean_curvature(&asset.mesh)
+        .into_iter()
+        .map(|h| h * r_scale)
+        .collect();
 
-    let render_mesh_view = |rgb: &mut [u8],
-                            zbuf: &mut [f64],
-                            vx0: usize,
-                            vy0: usize,
-                            vw: usize,
-                            vh: usize,
-                            forward: Vec3,
-                            up_hint: Vec3,
-                            draw_hulls: bool| {
-        let right = forward.cross(up_hint).norm();
-        let up = right.cross(forward).norm();
-        let mut min_u = f64::INFINITY; let mut max_u = f64::NEG_INFINITY;
-        let mut min_v = f64::INFINITY; let mut max_v = f64::NEG_INFINITY;
-        for &x in &[bb.min.x, bb.max.x] {
-            for &y in &[bb.min.y, bb.max.y] {
-                for &z in &[bb.min.z, bb.max.z] {
-                    let d = Vec3::new(x, y, z) - center;
-                    let u = d.dot(right); let v = d.dot(up);
-                    min_u = min_u.min(u); max_u = max_u.max(u);
-                    min_v = min_v.min(v); max_v = max_v.max(v);
-                }
-            }
-        }
-        let scale = ((vw as f64 * 0.80) / (max_u - min_u).max(1e-4))
-            .min((vh as f64 * 0.80) / (max_v - min_v).max(1e-4));
-        let mid_u = 0.5 * (min_u + max_u);
-        let mid_v = 0.5 * (min_v + max_v);
-        let project = |p: Vec3| -> (f64, f64, f64) {
-            let d = p - center;
-            (
-                vx0 as f64 + vw as f64 * 0.5 + (d.dot(right) - mid_u) * scale,
-                vy0 as f64 + vh as f64 * 0.5 - (d.dot(up) - mid_v) * scale,
-                d.dot(forward),
-            )
-        };
-
-        const PALETTE: [[f32; 3]; 8] = [
-            [0.32, 0.78, 0.56],
-            [0.36, 0.64, 0.94],
-            [0.92, 0.62, 0.28],
-            [0.74, 0.50, 0.90],
-            [0.90, 0.42, 0.52],
-            [0.32, 0.82, 0.86],
-            [0.82, 0.80, 0.34],
-            [0.64, 0.74, 0.82],
-        ];
-
-        let mut draw_tris = |verts: &[Vec3], tris: &[[usize; 3]], base_col: [f32; 3], use_mesh_mats: bool| {
-            for (ti, &t) in tris.iter().enumerate() {
-                let a = verts[t[0]]; let b = verts[t[1]]; let c = verts[t[2]];
-                let n = (b - a).cross(c - a).norm();
-                if n.dot(forward) > 0.08 {
-                    continue;
-                }
-                let tri_col = if use_mesh_mats {
+    // Warm alabaster clay default (#DDD4C8 linear), or preserved multi-material base colors
+    let warm_clay: [f32; 3] = [0.72, 0.66, 0.58];
+    let tri_albedos: Option<Vec<[f32; 3]>> = if asset.mesh.has_materials() {
+        Some(
+            (0..asset.mesh.tris.len())
+                .map(|ti| {
                     asset
                         .mesh
                         .tri_material(ti)
-                        .map(|pm| {
-                            [
-                                linear_to_srgb(pm.base_color[0] as f64) as f32,
-                                linear_to_srgb(pm.base_color[1] as f64) as f32,
-                                linear_to_srgb(pm.base_color[2] as f64) as f32,
-                            ]
-                        })
-                        .unwrap_or(base_col)
-                } else {
-                    base_col
-                };
-                let ndl = n.dot(light_dir).max(0.0);
-                let hemi = 0.34 + 0.22 * (n.z * 0.5 + 0.5);
-                let shade = (hemi + 0.66 * ndl).min(1.18) as f32;
-                let col = [
-                    (tri_col[0] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                    (tri_col[1] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                    (tri_col[2] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                ];
-                raster_tri(rgb, zbuf, width, vx0, vy0, vx0 + vw, vy0 + vh, project(a), project(b), project(c), col);
-            }
-        };
-
-        if draw_hulls {
-            if let Some(ref hr) = asset.hull_report {
-                for (hi, h) in hr.hulls.iter().enumerate() {
-                    draw_tris(&h.verts, &h.tris, PALETTE[hi % PALETTE.len()], false);
-                }
-                return;
-            }
-        }
-        draw_tris(&asset.mesh.verts, &asset.mesh.tris, [0.72, 0.78, 0.86], true);
+                        .map(|pm| [pm.base_color[0], pm.base_color[1], pm.base_color[2]])
+                        .unwrap_or(warm_clay)
+                })
+                .collect(),
+        )
+    } else {
+        None
     };
 
     let iso_fwd = Vec3::new(0.62, 0.54, -0.57).norm();
     let up_z = Vec3::new(0.0, 0.0, 1.0);
-    // Panel 1 (Top-Left): Conditioned Mesh Iso
-    render_mesh_view(&mut rgb, &mut zbuf, 0, 0, hw, hh, iso_fwd, up_z, false);
-    // Panel 2 (Top-Right): Color-Coded Convex Collision Hulls Iso
-    render_mesh_view(&mut rgb, &mut zbuf, hw, 0, width - hw, hh, iso_fwd, up_z, true);
-    // Panel 3 (Bottom-Left): Front Elevation
-    render_mesh_view(&mut rgb, &mut zbuf, 0, hh, hw, height - hh, Vec3::new(0.0, 1.0, 0.0), up_z, false);
+
+    // Panel 1 (Top-Left): Conditioned Mesh Iso (Warm Studio Clay + SSAO + Cavity)
+    render_panel_gbuffer(
+        &mut rgb, width, 0, 0, hw, hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+        iso_fwd, up_z, StudioLens::StudioClay,
+    );
+
+    // Panel 2 (Top-Right): Color-Coded Convex Collision Hulls (or Class-A Zebra Stripes if no hulls)
+    if let Some(ref hr) = asset.hull_report {
+        const PALETTE: [[f32; 3]; 8] = [
+            [0.14, 0.56, 0.34],
+            [0.16, 0.42, 0.80],
+            [0.80, 0.38, 0.12],
+            [0.52, 0.26, 0.76],
+            [0.78, 0.20, 0.28],
+            [0.14, 0.62, 0.68],
+            [0.64, 0.60, 0.14],
+            [0.42, 0.52, 0.62],
+        ];
+        let mut hv: Vec<Vec3> = Vec::new();
+        let mut ht: Vec<[usize; 3]> = Vec::new();
+        let mut ha: Vec<[f32; 3]> = Vec::new();
+        for (hi, h) in hr.hulls.iter().enumerate() {
+            let base = hv.len();
+            hv.extend_from_slice(&h.verts);
+            let col = PALETTE[hi % PALETTE.len()];
+            for &t in &h.tris {
+                ht.push([base + t[0], base + t[1], base + t[2]]);
+                ha.push(col);
+            }
+        }
+        let h_norms = compute_crease_corner_normals(&hv, &ht, 0.99);
+        render_panel_gbuffer(
+            &mut rgb, width, hw, 0, width - hw, hh, bb,
+            &hv, &ht, &h_norms, None, Some(&ha), warm_clay,
+            iso_fwd, up_z, StudioLens::StudioClay,
+        );
+    } else {
+        render_panel_gbuffer(
+            &mut rgb, width, hw, 0, width - hw, hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), None, warm_clay,
+            iso_fwd, up_z, StudioLens::Zebra,
+        );
+    }
+
+    // Panel 3 (Bottom-Left): Front Elevation Profile (Warm Studio Clay + SSAO)
+    render_panel_gbuffer(
+        &mut rgb, width, 0, hh, hw, height - hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+        Vec3::new(0.0, 1.0, 0.0), up_z, StudioLens::StudioClay,
+    );
 
     // Panel 4 (Bottom-Right): UV Atlas `[0, 1]^2` Visualization (or Side Elevation if no UVs)
     if asset.mesh.has_uvs() {
+        let mut zbuf = vec![f64::INFINITY; width * height];
         let pad = 18usize;
         let uw = (width - hw).saturating_sub(pad * 2).max(16);
         let uh = (height - hh).saturating_sub(pad * 2).max(16);
         let sq = uw.min(uh);
         let ux0 = hw + (width - hw - sq) / 2;
         let uy0 = hh + (height - hh - sq) / 2;
-        // UV tile dark grid background
         for py in uy0..(uy0 + sq) {
             for px in ux0..(ux0 + sq) {
                 let o = (py * width + px) * 3;
@@ -2073,10 +2628,85 @@ pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec
             raster_tri(&mut rgb, &mut zbuf, width, ux0, uy0, ux0 + sq, uy0 + sq, p(uv3[0]), p(uv3[1]), p(uv3[2]), col);
         }
     } else {
-        render_mesh_view(&mut rgb, &mut zbuf, hw, hh, width - hw, height - hh, Vec3::new(-1.0, 0.0, 0.0), up_z, false);
+        render_panel_gbuffer(
+            &mut rgb, width, hw, hh, width - hw, height - hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+            Vec3::new(-1.0, 0.0, 0.0), up_z, StudioLens::StudioClay,
+        );
     }
 
     // Crisp panel dividers
+    for x in 0..width {
+        let o = (hh * width + x) * 3;
+        rgb[o] = 48; rgb[o + 1] = 60; rgb[o + 2] = 78;
+    }
+    for y in 0..height {
+        let o = (y * width + hw) * 3;
+        rgb[o] = 48; rgb[o + 1] = 60; rgb[o + 2] = 78;
+    }
+
+    encode_png_rgb(&rgb, width as u32, height as u32)
+}
+
+/// Export 2×2 Class-A Surface Diagnostic PNG (zero GPU, zero deps):
+/// Top-Left: Zebra Reflection Stripes (Front Iso) | Top-Right: Zebra Reflection Stripes (Rear Iso)
+/// Bottom-Left: Contact AO & Cavity               | Bottom-Right: Signed Mean Curvature `H` Map
+pub fn export_zebra_png(asset: &AssetState, width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let t = y as f32 / height.max(1) as f32;
+        let bg = [(18.0 + 10.0 * (1.0 - t)) as u8, (21.0 + 11.0 * (1.0 - t)) as u8, (27.0 + 12.0 * (1.0 - t)) as u8];
+        for x in 0..width {
+            let o = (y * width + x) * 3;
+            rgb[o] = bg[0]; rgb[o + 1] = bg[1]; rgb[o + 2] = bg[2];
+        }
+    }
+
+    let bb = asset.mesh.aabb();
+    if !bb.is_valid() {
+        return encode_png_rgb(&rgb, width as u32, height as u32);
+    }
+
+    let hw = width / 2;
+    let hh = height / 2;
+    let r_scale = 0.5 * bb.diagonal().max(1e-5);
+    let crease_cos = 42.0_f64.to_radians().cos();
+    let mesh_norms = compute_crease_corner_normals(&asset.mesh.verts, &asset.mesh.tris, crease_cos);
+    let vert_h_norm: Vec<f64> = compute_vertex_mean_curvature(&asset.mesh)
+        .into_iter()
+        .map(|h| h * r_scale)
+        .collect();
+    let warm_clay: [f32; 3] = [0.72, 0.66, 0.58];
+    let iso_front = Vec3::new(0.62, 0.54, -0.57).norm();
+    let iso_rear = Vec3::new(-0.62, -0.54, -0.57).norm();
+    let up_z = Vec3::new(0.0, 0.0, 1.0);
+
+    render_panel_gbuffer(
+        &mut rgb, width, 0, 0, hw, hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), None, warm_clay,
+        iso_front, up_z, StudioLens::Zebra,
+    );
+    render_panel_gbuffer(
+        &mut rgb, width, hw, 0, width - hw, hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), None, warm_clay,
+        iso_rear, up_z, StudioLens::Zebra,
+    );
+    render_panel_gbuffer(
+        &mut rgb, width, 0, hh, hw, height - hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), None, warm_clay,
+        iso_front, up_z, StudioLens::ContactAo,
+    );
+    render_panel_gbuffer(
+        &mut rgb, width, hw, hh, width - hw, height - hh, bb,
+        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+        Some(&vert_h_norm), None, warm_clay,
+        iso_front, up_z, StudioLens::CurvatureH,
+    );
+
     for x in 0..width {
         let o = (hh * width + x) * 3;
         rgb[o] = 48; rgb[o + 1] = 60; rgb[o + 2] = 78;

@@ -4,6 +4,8 @@ pub mod bvh;
 pub mod qem_policy;
 pub mod repair;
 pub mod remesh;
+pub mod local;
+pub mod subdiv;
 pub mod uv_policy;
 pub mod uv;
 pub mod ao_policy;
@@ -11,6 +13,8 @@ pub mod bake;
 pub mod hull_policy;
 pub mod hull;
 pub mod physics;
+pub mod form;
+pub mod quad;
 pub mod cad;
 pub mod voxel;
 pub mod png;
@@ -28,11 +32,14 @@ mod tests {
         export_obj, export_orm_png, export_stl_binary, export_studio_png, export_svg_sheet,
         export_urdf, export_usda, parse_glb, parse_obj, parse_stl,
     };
+    use crate::local::{local_remesh, LocalRemeshOptions, LocalSelection};
     use crate::math::Vec3;
     use crate::mesh::{generate_scan_fixture, AssetState, Mesh, PbrMaterial, Texture2D};
     use crate::physics::{compute_physics_report, infer_density_from_material};
     use crate::png::{decode_png, encode_png_rgb};
+    use crate::quad::{quadrify_mesh, QuadOptions};
     use crate::remesh::remesh_isotropic;
+    use crate::subdiv::{subdivide_loop, SubdivOptions};
     use crate::repair::{
         decimate_qem, fill_holes, fix_normals, normalize, prune_components, reorient_up,
         repair_non_manifold, rotate_euler, weld, weld_ex,
@@ -88,6 +95,11 @@ mod tests {
             uv_report: Some(uv),
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let glb = export_glb(&asset, true);
         assert_eq!(&glb[0..4], b"glTF");
@@ -171,6 +183,11 @@ mod tests {
             uv_report: Some(uv),
             bake_report: Some(Arc::new(br)),
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let glb = export_glb(&asset, false);
         assert_eq!(&glb[0..4], b"glTF");
@@ -303,6 +320,11 @@ mod tests {
             uv_report: Some(uv),
             bake_report: Some(Arc::new(br)),
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let alb_png = export_albedo_png(&asset).unwrap();
         assert_eq!(&alb_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -444,6 +466,11 @@ mod tests {
             uv_report: None,
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let raw_glb = export_glb(&unbaked_asset, false);
         let reloaded = parse_glb(&raw_glb, "reloaded_multi").unwrap();
@@ -474,6 +501,11 @@ mod tests {
             uv_report: Some(uv.clone()),
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let obj = export_obj(&unbaked_low);
         assert!(obj.contains("usemtl anodized_teal") && obj.contains("usemtl rubber_grip"));
@@ -494,6 +526,11 @@ mod tests {
             uv_report: Some(uv),
             bake_report: Some(Arc::new(br)),
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let orm_bytes = export_orm_png(&baked_asset).unwrap();
         let orm_img = decode_png(&orm_bytes).unwrap();
@@ -567,6 +604,11 @@ mod tests {
             uv_report: None,
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let raw_glb = export_glb(&init_asset, false);
         let mut reloaded = parse_glb(&raw_glb, "reloaded_asm").unwrap();
@@ -599,6 +641,11 @@ mod tests {
             uv_report: Some(uv),
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let glb = export_glb(&final_asset, true);
         let glb_s = String::from_utf8_lossy(&glb);
@@ -742,6 +789,11 @@ mod tests {
             uv_report: None,
             bake_report: None,
             physics_report: Some(Arc::new(phys)),
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
 
         let mjcf = export_mujoco_mjcf(&asset);
@@ -885,6 +937,11 @@ mod tests {
             uv_report: None,
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         };
         let glb = export_glb(&asset, false);
         let stl = export_stl_binary(&asset.mesh);
@@ -952,5 +1009,387 @@ mod tests {
         let si_after = TriBvh::build(&soup).count_self_intersections(&soup, 20);
         assert_eq!(si_after, 0, "voxel_remesh must eliminate all self-intersections, got {si_after}");
         assert_eq!(soup.used_material_count(), 2, "voxel_remesh must preserve multi-material assignments via BVH transfer");
+    }
+
+    #[test]
+    fn quadrify_recovers_100pct_clean_quads_on_subdivided_crate_and_exports_obj_usda() {
+        let mut m = generate_scan_fixture("crate", 4, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.0), true, true);
+        let orig_tris = m.tris.len();
+        assert_eq!(orig_tris % 2, 0);
+
+        let qr = quadrify_mesh(&m, QuadOptions::default());
+        assert_eq!(qr.quads.len(), orig_tris / 2, "subdivided crate should pair 100% into quads");
+        assert_eq!(qr.residual_tris.len(), 0);
+        assert!((qr.quad_tri_ratio - 1.0).abs() < 1e-9);
+        assert!(qr.mean_angle_dev_deg < 0.5, "expected ~90° corners, got dev={:.2}°", qr.mean_angle_dev_deg);
+        assert!(qr.angle_outliers_pct < 1e-6);
+        assert!(qr.mean_dihedral_deg < 0.5);
+        assert_eq!(qr.non_manifold_edges, 0);
+
+        let asset = AssetState {
+            mesh: m.clone(),
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+            quad_report: Some(Arc::new(qr)),
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
+        };
+
+        let obj = export_obj(&asset);
+        let quad_lines = obj.lines().filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5).count();
+        let tri_lines = obj.lines().filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 4).count();
+        assert_eq!(quad_lines, orig_tris / 2, "OBJ must emit native 4-vertex quad faces");
+        assert_eq!(tri_lines, 0);
+        let rt = parse_obj(&obj, "quad_rt").unwrap();
+        assert_eq!(rt.tris.len(), orig_tris, "OBJ quad roundtrip must preserve exact triangle count");
+        assert!(rt.stats().watertight, "re-triangulated quad OBJ must remain watertight");
+
+        let usda = export_usda(&asset, 1.0);
+        assert!(usda.contains("int[] faceVertexCounts = [4, 4,"), "USDA must emit native quad faceVertexCounts");
+        assert!(!usda.contains("faceVertexCounts = [3"), "pure quad mesh should have no triangle counts in Visual");
+    }
+
+    #[test]
+    fn quadrify_respects_uv_seams_materials_and_parts_and_handles_organic_meshes() {
+        // Multi-part, multi-material, UV-packed assembly
+        let mut c1 = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut c1, 1e-4);
+        fix_normals(&mut c1);
+        let mut c2 = c1.clone();
+        for v in &mut c2.verts {
+            v.x += 1.0; // touching face-to-face along x!
+        }
+
+        let mut asm = Mesh::new("asm");
+        asm.materials = vec![
+            PbrMaterial { name: "steel".into(), ..Default::default() },
+            PbrMaterial { name: "brass".into(), ..Default::default() },
+        ];
+        asm.part_names = vec!["left_box".into(), "right_box".into()];
+        for (pid, part) in [(0u16, &c1), (1u16, &c2)] {
+            let base = asm.verts.len();
+            asm.verts.extend_from_slice(&part.verts);
+            for &t in &part.tris {
+                asm.tris.push([base + t[0], base + t[1], base + t[2]]);
+                asm.tri_mat.push(pid);
+                asm.tri_part.push(pid);
+            }
+        }
+        unwrap_and_pack_uvs(&mut asm, 45.0, 0.01);
+        let qr = quadrify_mesh(&asm, QuadOptions::default());
+        assert_eq!(qr.non_manifold_edges, 0);
+        assert!(qr.quad_tri_ratio >= 0.99, "expected ~100% quad pairing on 2-part boxes, got {:.3}", qr.quad_tri_ratio);
+        for q in &qr.quads {
+            assert_eq!(asm.tri_part[q.src_tris[0]], asm.tri_part[q.src_tris[1]]);
+            assert_eq!(asm.tri_mat[q.src_tris[0]], asm.tri_mat[q.src_tris[1]]);
+        }
+
+        let asset = AssetState {
+            mesh: asm.clone(),
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+            quad_report: Some(Arc::new(qr)),
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
+        };
+        let obj = export_obj(&asset);
+        assert!(obj.contains("o left_box") && obj.contains("o right_box"));
+        assert!(obj.contains("usemtl steel") && obj.contains("usemtl brass"));
+        let quad_uv_lines = obj.lines().filter(|l| l.starts_with("f ") && l.contains('/') && l.split_whitespace().count() == 5).count();
+        assert_eq!(quad_uv_lines, asm.tris.len() / 2);
+        let rt = parse_obj(&obj, "asm_rt").unwrap();
+        assert_eq!(rt.tris.len(), asm.tris.len());
+        assert!(rt.has_uvs());
+        assert_eq!(rt.used_part_count(), 2);
+
+        let usda = export_usda(&asset, 1.0);
+        assert!(usda.contains("def Xform \"left_box\"") && usda.contains("def Xform \"right_box\""));
+        assert!(usda.contains("int[] faceVertexCounts = [4, 4,"));
+        assert!(usda.contains("texCoord2f[] primvars:st = ["));
+
+        // Organic / curved fixtures (statue + arch)
+        for kind in ["statue", "arch"] {
+            let mut m = generate_scan_fixture(kind, 5, 0.0, 0, 0, 0.0, 1.0).unwrap();
+            weld(&mut m, 1e-4);
+            fix_normals(&mut m);
+            normalize(&mut m, Some(1.8), true, true);
+            let q = quadrify_mesh(&m, QuadOptions::default());
+            assert_eq!(q.non_manifold_edges, 0, "{kind} must have 0 non-manifold edges");
+            assert!(q.quad_tri_ratio >= 0.70, "{kind} quad_ratio too low: {:.3}", q.quad_tri_ratio);
+            assert!(q.angle_outliers_pct <= 5.0, "{kind} AngOut% too high: {:.2}%", q.angle_outliers_pct);
+        }
+    }
+
+    #[test]
+    fn quadrify_augmenting_path_recovers_full_matching_on_4_tri_strip() {
+        // 4 planar triangles in a strip where middle pair (t1, t2) is slightly more square than
+        // outer pairs, tempting naive greedy to pick (t1, t2) and leave t0 & t3 stranded.
+        // Leaf peeling + augmenting path optimization must recover 2 quads (100% paired).
+        let mut m = Mesh::new("strip");
+        m.verts = vec![
+            Vec3::new(0.0, 0.0, 0.0), // 0
+            Vec3::new(1.0, 0.0, 0.0), // 1
+            Vec3::new(2.0, 0.0, 0.0), // 2
+            Vec3::new(0.1, 1.0, 0.0), // 3
+            Vec3::new(1.0, 1.0, 0.0), // 4
+            Vec3::new(1.9, 1.0, 0.0), // 5
+        ];
+        // t0=(0,1,3), t1=(1,4,3), t2=(1,2,4), t3=(2,5,4)
+        m.tris = vec![[0, 1, 3], [1, 4, 3], [1, 2, 4], [2, 5, 4]];
+        let qr = quadrify_mesh(&m, QuadOptions::default());
+        assert_eq!(qr.quads.len(), 2, "4-tri strip must match into 2 quads, got {}", qr.quads.len());
+        assert_eq!(qr.residual_tris.len(), 0);
+        assert_eq!(qr.non_manifold_edges, 0);
+    }
+
+    #[test]
+    fn local_remesh_sphere_locks_k_preserves_uvs_and_achieves_100pct_ic() {
+        let mut m = generate_scan_fixture("statue", 6, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.8), true, true);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+        m.colors = m
+            .verts
+            .iter()
+            .map(|v| [(v.x + 0.5) as f32, (v.y + 0.5) as f32, (v.z / 1.8) as f32, 1.0])
+            .collect();
+
+        // Snapshot faces & vertices far below z = 1.0 (guaranteed strictly inside K for sphere at z=1.55, r=0.28)
+        let orig_verts = m.verts.clone();
+        let orig_colors = m.colors.clone();
+        let k_tris_snap: Vec<([usize; 3], [crate::math::Vec2; 3])> = m
+            .tris
+            .iter()
+            .enumerate()
+            .filter(|&(_, &t)| {
+                m.verts[t[0]].z < 0.8 && m.verts[t[1]].z < 0.8 && m.verts[t[2]].z < 0.8
+            })
+            .map(|(ti, &t)| (t, m.uvs[ti]))
+            .collect();
+        assert!(k_tris_snap.len() > 80, "expected large protected K region");
+
+        let rep = local_remesh(
+            &mut m,
+            &LocalRemeshOptions {
+                selection: LocalSelection::Sphere {
+                    center: Vec3::new(0.0, 0.0, 1.55),
+                    radius: 0.28,
+                },
+                rings: 1,
+                iters: 3,
+                density: 1.8,
+                ..Default::default()
+            },
+        );
+
+        assert!((rep.interface_completeness_pct - 100.0).abs() < 1e-6, "IC% must be 100%, got {:.2}%", rep.interface_completeness_pct);
+        assert!(rep.interface_edges > 0, "expected non-empty seam between K and U");
+        assert!(rep.protected_faces >= k_tris_snap.len());
+        assert!(rep.edited_faces_after > rep.band_faces + rep.interior_faces_before, "density=1.8 should locally refine U");
+        assert!(m.has_uvs(), "local_remesh must preserve UVs");
+        assert!(m.has_colors(), "local_remesh must preserve vertex colors");
+        let st = m.stats();
+        assert!(st.watertight, "local_remesh must preserve watertightness: B={} NM={} WC={}", st.boundary_edges, st.non_manifold_edges, st.winding_conflicts);
+
+        // Verify EVERY protected K triangle & vertex is bit-for-bit untouched (positions, UVs, colors)!
+        for &(kt, kuv) in &k_tris_snap {
+            let pos = m.tris.iter().position(|&t| t == kt).expect("protected K triangle must remain intact");
+            for c in 0..3 {
+                assert_eq!(m.verts[kt[c]].x, orig_verts[kt[c]].x);
+                assert_eq!(m.verts[kt[c]].y, orig_verts[kt[c]].y);
+                assert_eq!(m.verts[kt[c]].z, orig_verts[kt[c]].z);
+                assert_eq!(m.colors[kt[c]], orig_colors[kt[c]]);
+                assert_eq!(m.uvs[pos][c].x, kuv[c].x);
+                assert_eq!(m.uvs[pos][c].y, kuv[c].y);
+            }
+        }
+    }
+
+    #[test]
+    fn local_remesh_holes_and_self_intersection_repair_preserve_k() {
+        // 1. Local hole cap + refinement without touching K
+        let mut m = generate_scan_fixture("statue", 6, 0.004, 3, 2, 0.1, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        prune_components(&mut m, Some(1), 0.01);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.8), true, true);
+        assert!(!m.stats().watertight, "fixture must start with open holes");
+
+        let rep = local_remesh(
+            &mut m,
+            &LocalRemeshOptions {
+                selection: LocalSelection::Holes,
+                rings: 1,
+                iters: 3,
+                fill_open_holes: true,
+                ..Default::default()
+            },
+        );
+        assert!(rep.holes_filled >= 3, "expected >=3 holes filled, got {}", rep.holes_filled);
+        assert!((rep.interface_completeness_pct - 100.0).abs() < 1e-6);
+        assert!(rep.protected_faces > 150, "majority of statue must remain locked in K, got {}", rep.protected_faces);
+        let st = m.stats();
+        assert!(st.watertight, "hole-repaired mesh must be watertight: B={} NM={} WC={}", st.boundary_edges, st.non_manifold_edges, st.winding_conflicts);
+
+        // 2. Localized self-intersection poke on a subdivided crate -> untangled locally while K stays locked!
+        let mut box_m = generate_scan_fixture("crate", 6, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut box_m, 1e-4);
+        fix_normals(&mut box_m);
+        normalize(&mut box_m, Some(1.0), true, true);
+        // Find vertex closest to center of top face (0, 0, 1.0) and poke it deep down through the bottom!
+        let top_vi = box_m
+            .verts
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (**a - Vec3::new(0.0, 0.0, 1.0)).len_sq();
+                let db = (**b - Vec3::new(0.0, 0.0, 1.0)).len_sq();
+                da.partial_cmp(&db).unwrap()
+            })
+            .unwrap()
+            .0;
+        box_m.verts[top_vi] = Vec3::new(0.08, 0.05, -0.35); // pierces strictly through bottom face triangles!
+        let si_before = TriBvh::build(&box_m).count_self_intersections(&box_m, 100);
+        assert!(si_before > 0, "poked spike must create self-intersections");
+
+        let si_rep = local_remesh(
+            &mut box_m,
+            &LocalRemeshOptions {
+                selection: LocalSelection::SelfIntersections,
+                rings: 1,
+                iters: 6,
+                smooth: 0.6,
+                project: true,
+                ..Default::default()
+            },
+        );
+        let si_after = TriBvh::build(&box_m).count_self_intersections(&box_m, 100);
+        assert_eq!(si_after, 0, "localized self-intersection spike should untangle to 0, got {si_after} (was {si_before})");
+        assert!((si_rep.interface_completeness_pct - 100.0).abs() < 1e-6);
+        assert!(si_rep.protected_faces > 200, "untouched box faces must remain frozen in K");
+        let bst = box_m.stats();
+        assert!(bst.watertight, "untangled box must be watertight: B={} NM={} WC={} degen={}", bst.boundary_edges, bst.non_manifold_edges, bst.winding_conflicts, bst.degenerate_tris);
+    }
+
+    #[test]
+    fn subdivide_loop_shrinkage_compensation_preserves_volume_vertices_creases_and_uvs() {
+        // 1. Compare classic Loop vs Deng & Ma shrinkage-compensated Loop on curved organic statue
+        let mut base = generate_scan_fixture("statue", 4, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut base, 1e-4);
+        fix_normals(&mut base);
+        normalize(&mut base, Some(1.8), true, true);
+        unwrap_and_pack_uvs(&mut base, 45.0, 0.01);
+        base.colors = vec![[0.8, 0.5, 0.2, 1.0]; base.verts.len()];
+        base.materials = vec![PbrMaterial { name: "clay".into(), ..Default::default() }];
+        base.tri_mat = vec![0u16; base.tris.len()];
+        let orig_tris = base.tris.len();
+
+        let mut classic = base.clone();
+        let rep_classic = subdivide_loop(
+            &mut classic,
+            SubdivOptions { levels: 2, compensate: false, crease_angle_deg: None, wpi_iters: 12 },
+        );
+
+        let mut comp = base.clone();
+        let rep_comp = subdivide_loop(
+            &mut comp,
+            SubdivOptions { levels: 2, compensate: true, crease_angle_deg: None, wpi_iters: 12 },
+        );
+
+        assert_eq!(comp.tris.len(), orig_tris * 16);
+        assert!(comp.stats().watertight, "subdivided mesh must remain watertight");
+        assert!(comp.has_uvs(), "subdivide_loop must preserve UVs");
+        assert!(comp.has_colors(), "subdivide_loop must preserve vertex colors");
+        assert!(comp.has_materials(), "subdivide_loop must preserve materials");
+        assert!(rep_comp.limit_residual < 1e-4, "WPI limit residual too large: {:.6}", rep_comp.limit_residual);
+        assert!(
+            rep_comp.mean_orig_disp < rep_classic.mean_orig_disp * 0.25,
+            "compensated Loop must dramatically reduce vertex shrinkage: comp={:.5} vs classic={:.5}",
+            rep_comp.mean_orig_disp, rep_classic.mean_orig_disp
+        );
+        // Bounding-box / silhouette height preservation (classic Loop contracts; compensated Loop preserves height)
+        let classic_h_err = (classic.aabb().size().z - 1.8).abs();
+        let comp_h_err = (comp.aabb().size().z - 1.8).abs();
+        assert!(
+            comp_h_err < classic_h_err * 0.35,
+            "compensated Loop must preserve height/silhouette: comp_h_err={:.4}m vs classic_h_err={:.4}m",
+            comp_h_err, classic_h_err
+        );
+        assert!(
+            rep_classic.volume_after < rep_classic.volume_before * 0.92,
+            "classic Loop should exhibit noticeable volume contraction"
+        );
+        assert!(
+            rep_comp.volume_after >= rep_comp.volume_before * 0.98,
+            "compensated Loop must eliminate volume contraction: before={:.4} after={:.4}",
+            rep_comp.volume_before, rep_comp.volume_after
+        );
+
+        // 2. Sharp CAD crease preservation (`crease_angle_deg = Some(45.0)`) on a sharp cube!
+        let mut cube = generate_scan_fixture("crate", 1, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut cube, 1e-4);
+        fix_normals(&mut cube);
+        normalize(&mut cube, Some(1.0), true, true);
+        let cube_orig_tris = cube.tris.len();
+        let c_rep = subdivide_loop(
+            &mut cube,
+            SubdivOptions { levels: 2, compensate: true, crease_angle_deg: Some(45.0), wpi_iters: 12 },
+        );
+        assert!(cube.stats().watertight);
+        assert_eq!(cube.tris.len(), cube_orig_tris * 16);
+        assert!(
+            (c_rep.volume_after - c_rep.volume_before).abs() < 1e-4,
+            "creased cube subdivision must preserve exact volume: before={:.5} after={:.5}",
+            c_rep.volume_before, c_rep.volume_after
+        );
+    }
+
+    #[test]
+    fn kiln_appendix_a3_topology_metrics_valence_small_loops_and_zero_faces() {
+        // 1. Clean subdivided icosphere-like / statue mesh -> small_loops == 0, zf == 0%, low val_irr
+        let mut clean = generate_scan_fixture("statue", 6, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut clean, 1e-4);
+        fix_normals(&mut clean);
+        subdivide_loop(&mut clean, SubdivOptions { levels: 1, compensate: true, crease_angle_deg: None, wpi_iters: 8 });
+        let st_clean = clean.stats();
+        assert_eq!(st_clean.small_loops, 0);
+        assert_eq!(st_clean.small_loops_per_1k, 0.0);
+        assert_eq!(st_clean.zero_area_tris, 0);
+        assert_eq!(st_clean.zero_face_pct, 0.0);
+        assert!(st_clean.valence_irregularity < 0.25, "subdivided mesh should have low valence irregularity: {:.3}", st_clean.valence_irregularity);
+
+        // 2. Mesh with 3 small holes (3-edge / 4-edge open loops) + 2 injected zero-area degenerate triangles
+        let mut bad = generate_scan_fixture("statue", 6, 0.0, 3, 0, 0.0, 1.0).unwrap();
+        weld(&mut bad, 1e-4);
+        fix_normals(&mut bad);
+        // Inject 2 collinear zero-area triangles (area == 0 < 1e-12)
+        let v0 = bad.verts.len();
+        bad.verts.push(Vec3::new(0.0, 0.0, 0.0));
+        bad.verts.push(Vec3::new(1.0, 0.0, 0.0));
+        bad.verts.push(Vec3::new(2.0, 0.0, 0.0));
+        bad.tris.push([v0, v0 + 1, v0 + 2]);
+        bad.tris.push([v0, v0 + 2, v0 + 1]);
+
+        let st_bad = bad.stats();
+        assert!(st_bad.small_loops >= 3, "expected >=3 small boundary loops, got {}", st_bad.small_loops);
+        assert!(st_bad.small_loops_per_1k > 5.0, "expected noticeable SL/1k, got {:.2}", st_bad.small_loops_per_1k);
+        assert_eq!(st_bad.zero_area_tris, 2);
+        assert!(st_bad.zero_face_pct > 0.1 && st_bad.zero_face_pct < 2.0);
     }
 }

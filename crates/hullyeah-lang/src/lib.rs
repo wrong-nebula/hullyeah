@@ -8,14 +8,20 @@ use std::time::Instant;
 use hullyeah_core::bake::{bake_pbr_maps_with_mode, AoMode};
 use hullyeah_core::bvh::TriBvh;
 use hullyeah_core::cad::{align_principal, flatten_base, simplify_planar};
+use hullyeah_core::form::{
+    audit_mesh, fair_mesh, stabilize_mesh, AuditOptions, FairOptions, StabilizeOptions,
+};
 use hullyeah_core::hull::{decompose_convex_hulls, decompose_convex_hulls_per_part};
 use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_stl};
+use hullyeah_core::local::{local_remesh, LocalRemeshOptions, LocalSelection};
 use hullyeah_core::math::Vec3;
 use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
 #[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
 use hullyeah_core::physics::compute_physics_report;
+use hullyeah_core::quad::{quadrify_mesh, QuadOptions};
 use hullyeah_core::remesh::remesh_isotropic;
+use hullyeah_core::subdiv::{subdivide_loop, SubdivOptions};
 use hullyeah_core::repair::{
     decimate_qem, fill_holes, fix_normals, normalize, prune_components_ex, reorient_up,
     repair_non_manifold, rotate_euler, weld_ex,
@@ -149,6 +155,11 @@ impl Session {
             uv_report: None,
             bake_report: None,
             physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
         });
         Ok(self.inspect())
     }
@@ -220,7 +231,7 @@ impl Session {
         let st = work.mesh.stats();
         if errors.is_empty() {
             for expr in &asserts {
-                if let Err(msg) = check_assert(&work, &st, expr) {
+                if let Err(msg) = check_assert(&mut work, &st, expr) {
                     contract_failed = true;
                     errors.push(msg);
                 }
@@ -240,7 +251,7 @@ impl Session {
     }
 }
 
-fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &str) -> Result<(), String> {
+fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &str) -> Result<(), String> {
     let compact = expr.replace(' ', "");
     match compact.as_str() {
         "watertight" | "watertight==true" | "wt==ok" => {
@@ -295,6 +306,11 @@ fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &
         "components" => st.components as f64,
         "boundary" | "boundary_edges" => st.boundary_edges as f64,
         "non_manifold" => st.non_manifold_edges as f64,
+        "val_irr" | "valence_irregularity" => st.valence_irregularity,
+        "sl_1k" | "small_loops_per_1k" => st.small_loops_per_1k,
+        "small_loops" => st.small_loops as f64,
+        "zf_pct" | "zero_face_pct" => st.zero_face_pct,
+        "zero_faces" => st.zero_area_tris as f64,
         "height" => st.bbox.size().z,
         "hulls" => asset.hull_report.as_ref().map_or(0.0, |h| h.hulls.len() as f64),
         "max_hull_verts" => asset.hull_report.as_ref().map_or(0.0, |h| h.max_verts_per_hull as f64),
@@ -316,11 +332,92 @@ fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &
             .as_ref()
             .map(|p| p.support_margin)
             .unwrap_or_else(|| compute_physics_report(&asset.mesh, None, None).support_margin),
+        "tip_angle_deg" | "tip_angle" => asset
+            .physics_report
+            .as_ref()
+            .map(|p| p.tip_angle_deg)
+            .unwrap_or_else(|| compute_physics_report(&asset.mesh, None, None).tip_angle_deg),
+        "com_visual_offset" => asset
+            .physics_report
+            .as_ref()
+            .map(|p| p.com_visual_offset)
+            .unwrap_or_else(|| compute_physics_report(&asset.mesh, None, None).com_visual_offset),
         "self_intersections" | "intersections" => {
-            let bvh = TriBvh::build(&asset.mesh);
-            let limit = (rhs.max(0.0) as usize).saturating_add(1);
-            bvh.count_self_intersections(&asset.mesh, limit) as f64
+            if let Some(ref ar) = asset.audit_report {
+                (ar.within_intersections + ar.cross_intersections) as f64
+            } else {
+                let bvh = TriBvh::build(&asset.mesh);
+                let limit = (rhs.max(0.0) as usize).saturating_add(1);
+                bvh.count_self_intersections(&asset.mesh, limit) as f64
+            }
         }
+        "contact_islands" | "islands" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.contact_islands as f64
+        }
+        "floating_parts" | "floaters" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.floating_parts as f64
+        }
+        "macro_disconnected" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.macro_disconnected_count as f64
+        }
+        "micro_floaters" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.micro_floating_count as f64
+        }
+        "within_intersections" | "within_si" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.within_intersections as f64
+        }
+        "cross_intersections" | "cross_si" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.cross_intersections as f64
+        }
+        "panel_rms_deg" | "panel_rms" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.panel_rms_deg
+        }
+        "sharp_edge_frac" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.sharp_edge_frac
+        }
+        "grad_h_rms" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.grad_h_rms
+        }
+        "sym_err" | "symmetry_err" => {
+            let ar = asset
+                .audit_report
+                .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
+            ar.sym_err
+        }
+        "quads" => asset.quad_report.as_ref().map_or(0.0, |q| q.quads.len() as f64),
+        "quad_ratio" => asset.quad_report.as_ref().map_or(0.0, |q| q.quad_tri_ratio),
+        "quad_face_ratio" => asset.quad_report.as_ref().map_or(0.0, |q| q.quad_face_ratio),
+        "quad_ang_out" => asset.quad_report.as_ref().map_or(100.0, |q| q.angle_outliers_pct),
+        "interface_completeness" | "ic" => asset.local_report.as_ref().map_or(100.0, |l| l.interface_completeness_pct),
+        "protected_faces" => asset.local_report.as_ref().map_or(0.0, |l| l.protected_faces as f64),
+        "local_defects" => asset.local_report.as_ref().map_or(0.0, |l| l.defects_after as f64),
         other => return Err(format!("unknown assert metric '{other}'")),
     };
 
@@ -348,6 +445,10 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
         "{status} [{ms:.2}ms] asset={} V={} F={} ({:+}) WT={wt} B={} NM={} WC={} C={}{genus}\n",
         asset.mesh.name, st.verts, st.tris, dt, st.boundary_edges, st.non_manifold_edges, st.winding_conflicts, st.components
     );
+    out.push_str(&format!(
+        "topo: val_irr={:.3} sl_1k={:.2} small_loops={} zf={:.2}%\n",
+        st.valence_irregularity, st.small_loops_per_1k, st.small_loops, st.zero_face_pct
+    ));
     out.push_str(&format!(
         "bounds: vol={:.4}m3 area={:.3}m2 size=[{:.2},{:.2},{:.2}] grounded={}\n",
         st.signed_volume, st.surface_area, sz.x, sz.y, sz.z, st.grounded
@@ -399,10 +500,46 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
     if let Some(ref pr) = asset.physics_report {
         let b = &pr.total;
         out.push_str(&format!(
-            "physics: mass={:.3}kg rho={:.0}kg/m3 com=[{:.3},{:.3},{:.3}] I=[{:.3e},{:.3e},{:.3e}] stable={} margin={:.3}m\n",
+            "physics: mass={:.3}kg rho={:.0}kg/m3 com=[{:.3},{:.3},{:.3}] I=[{:.3e},{:.3e},{:.3e}] stable={} margin={:.3}m tip={:.1}deg\n",
             b.mass, b.density, b.com.x, b.com.y, b.com.z,
             b.principal_inertia[0], b.principal_inertia[1], b.principal_inertia[2],
-            pr.stable, pr.support_margin
+            pr.stable, pr.support_margin, pr.tip_angle_deg
+        ));
+    }
+    if let Some(ref sr) = asset.stabilize_report {
+        out.push_str(&format!(
+            "stabilize: margin={:.3}->{:.3}m tip={:.1}->{:.1}deg stable={} dvol={:.3}%\n",
+            sr.margin_before, sr.margin_after, sr.tip_angle_before_deg, sr.tip_angle_after_deg,
+            sr.stable_after, sr.volume_rel_delta * 100.0
+        ));
+    }
+    if let Some(ref fr) = asset.fair_report {
+        out.push_str(&format!(
+            "fair: iters={} panel_rms={:.2}->{:.2}deg dvol={:.3}% max_disp={:.4}m\n",
+            fr.iters_applied, fr.panel_rms_before_deg, fr.panel_rms_after_deg,
+            fr.volume_rel_delta * 100.0, fr.max_displacement
+        ));
+    }
+    if let Some(ref ar) = asset.audit_report {
+        out.push_str(&format!(
+            "audit: islands={} float={} (macro={},micro={}) si_in={} si_cross={} panel_rms={:.2}deg sym={:.4}\n",
+            ar.contact_islands, ar.floating_parts, ar.macro_disconnected_count, ar.micro_floating_count,
+            ar.within_intersections, ar.cross_intersections, ar.panel_rms_deg, ar.sym_err
+        ));
+    }
+    if let Some(ref qr) = asset.quad_report {
+        out.push_str(&format!(
+            "quads: count={} tris={} quad_ratio={:.1}% ang_out={:.2}% avg_dev={:.1}deg\n",
+            qr.quads.len(), qr.residual_tris.len(), qr.quad_tri_ratio * 100.0,
+            qr.angle_outliers_pct, qr.mean_angle_dev_deg
+        ));
+    }
+    if let Some(ref lr) = asset.local_report {
+        out.push_str(&format!(
+            "local: K={} R={} U_out={} seam={} IC={:.1}% defects={}->{} min_q={:.2}->{:.2}\n",
+            lr.protected_faces, lr.band_faces, lr.edited_faces_after, lr.interface_edges,
+            lr.interface_completeness_pct, lr.defects_before, lr.defects_after,
+            lr.min_quality_before, lr.min_quality_after
         ));
     }
     for e in errors {
@@ -445,7 +582,7 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
         .map(|g| g.to_string())
         .unwrap_or_else(|| "null".to_string());
     s.push_str(&format!(
-        "\"ok\":{},\"elapsed_ms\":{:.3},\"asset\":{},\"verts\":{},\"tris\":{},\"watertight\":{},\"boundary_edges\":{},\"non_manifold_edges\":{},\"winding_conflicts\":{},\"components\":{},\"genus\":{},\"volume\":{:.6},\"area\":{:.6},\"grounded\":{},\"bbox\":{{\"min\":[{:.6},{:.6},{:.6}],\"max\":[{:.6},{:.6},{:.6}],\"size\":[{:.6},{:.6},{:.6}]}}",
+        "\"ok\":{},\"elapsed_ms\":{:.3},\"asset\":{},\"verts\":{},\"tris\":{},\"watertight\":{},\"boundary_edges\":{},\"non_manifold_edges\":{},\"winding_conflicts\":{},\"valence_irregularity\":{:.5},\"small_loops\":{},\"small_loops_per_1k\":{:.4},\"zero_area_tris\":{},\"zero_face_pct\":{:.4},\"components\":{},\"genus\":{},\"volume\":{:.6},\"area\":{:.6},\"grounded\":{},\"bbox\":{{\"min\":[{:.6},{:.6},{:.6}],\"max\":[{:.6},{:.6},{:.6}],\"size\":[{:.6},{:.6},{:.6}]}}",
         ok,
         elapsed_ms,
         json_escape(&asset.mesh.name),
@@ -455,6 +592,11 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
         st.boundary_edges,
         st.non_manifold_edges,
         st.winding_conflicts,
+        st.valence_irregularity,
+        st.small_loops,
+        st.small_loops_per_1k,
+        st.zero_area_tris,
+        st.zero_face_pct,
         st.components,
         genus_json,
         st.signed_volume.abs(),
@@ -525,11 +667,50 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
     if let Some(ref pr) = asset.physics_report {
         let b = &pr.total;
         s.push_str(&format!(
-            ",\"physics\":{{\"mass\":{:.6},\"density\":{:.3},\"com\":[{:.6},{:.6},{:.6}],\"inertia\":[{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e}],\"principal_inertia\":[{:.8e},{:.8e},{:.8e}],\"stable\":{},\"support_margin\":{:.6}}}",
+            ",\"physics\":{{\"mass\":{:.6},\"density\":{:.3},\"com\":[{:.6},{:.6},{:.6}],\"inertia\":[{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e}],\"principal_inertia\":[{:.8e},{:.8e},{:.8e}],\"stable\":{},\"support_margin\":{:.6},\"tip_angle_deg\":{:.3},\"com_visual_offset\":{:.6}}}",
             b.mass, b.density, b.com.x, b.com.y, b.com.z,
             b.inertia[0], b.inertia[1], b.inertia[2], b.inertia[3], b.inertia[4], b.inertia[5],
             b.principal_inertia[0], b.principal_inertia[1], b.principal_inertia[2],
-            pr.stable, pr.support_margin
+            pr.stable, pr.support_margin, pr.tip_angle_deg, pr.com_visual_offset
+        ));
+    }
+    if let Some(ref sr) = asset.stabilize_report {
+        s.push_str(&format!(
+            ",\"stabilize\":{{\"margin_before\":{:.6},\"margin_after\":{:.6},\"tip_angle_before_deg\":{:.3},\"tip_angle_after_deg\":{:.3},\"stable_after\":{},\"shift_xy\":[{:.6},{:.6}],\"volume_rel_delta\":{:.6}}}",
+            sr.margin_before, sr.margin_after, sr.tip_angle_before_deg, sr.tip_angle_after_deg,
+            sr.stable_after, sr.shift_xy[0], sr.shift_xy[1], sr.volume_rel_delta
+        ));
+    }
+    if let Some(ref fr) = asset.fair_report {
+        s.push_str(&format!(
+            ",\"fair\":{{\"iters\":{},\"panel_rms_before_deg\":{:.4},\"panel_rms_after_deg\":{:.4},\"volume_rel_delta\":{:.6},\"max_displacement\":{:.6}}}",
+            fr.iters_applied, fr.panel_rms_before_deg, fr.panel_rms_after_deg,
+            fr.volume_rel_delta, fr.max_displacement
+        ));
+    }
+    if let Some(ref ar) = asset.audit_report {
+        s.push_str(&format!(
+            ",\"audit\":{{\"components\":{},\"contact_islands\":{},\"floating_parts\":{},\"macro_disconnected\":{},\"micro_floaters\":{},\"floating_vol_frac\":{:.6},\"min_floating_gap\":{:.6},\"within_intersections\":{},\"cross_intersections\":{},\"intersecting_faces\":{},\"sharp_edge_frac\":{:.5},\"panel_rms_deg\":{:.4},\"grad_h_rms\":{:.4},\"sym_err\":{:.6},\"sym_err_x\":{:.6},\"sym_err_y\":{:.6}}}",
+            ar.num_components, ar.contact_islands, ar.floating_parts, ar.macro_disconnected_count,
+            ar.micro_floating_count, ar.floating_vol_frac, ar.min_floating_gap,
+            ar.within_intersections, ar.cross_intersections, ar.intersecting_faces,
+            ar.sharp_edge_frac, ar.panel_rms_deg, ar.grad_h_rms, ar.sym_err, ar.sym_err_x, ar.sym_err_y
+        ));
+    }
+    if let Some(ref qr) = asset.quad_report {
+        s.push_str(&format!(
+            ",\"quads\":{{\"count\":{},\"residual_tris\":{},\"quad_ratio\":{:.5},\"quad_face_ratio\":{:.5},\"mean_angle_dev_deg\":{:.3},\"angle_outliers_pct\":{:.3},\"mean_dihedral_deg\":{:.3},\"non_manifold_edges\":{}}}",
+            qr.quads.len(), qr.residual_tris.len(), qr.quad_tri_ratio, qr.quad_face_ratio,
+            qr.mean_angle_dev_deg, qr.angle_outliers_pct, qr.mean_dihedral_deg, qr.non_manifold_edges
+        ));
+    }
+    if let Some(ref lr) = asset.local_report {
+        s.push_str(&format!(
+            ",\"local\":{{\"protected_faces\":{},\"protected_verts\":{},\"band_faces\":{},\"interior_faces_before\":{},\"edited_faces_after\":{},\"interface_edges\":{},\"interface_completeness_pct\":{:.3},\"defects_before\":{},\"defects_after\":{},\"min_quality_before\":{:.4},\"min_quality_after\":{:.4},\"holes_filled\":{}}}",
+            lr.protected_faces, lr.protected_verts, lr.band_faces, lr.interior_faces_before,
+            lr.edited_faces_after, lr.interface_edges, lr.interface_completeness_pct,
+            lr.defects_before, lr.defects_after, lr.min_quality_before, lr.min_quality_after,
+            lr.holes_filled
         ));
     }
 
@@ -654,6 +835,11 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     uv_report: None,
                     bake_report: None,
                     physics_report: None,
+                    quad_report: None,
+                    local_report: None,
+                    audit_report: None,
+                    fair_report: None,
+                    stabilize_report: None,
                 };
             }
             "load" => {
@@ -682,6 +868,11 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                         uv_report: None,
                         bake_report: None,
                         physics_report: None,
+                        quad_report: None,
+                        local_report: None,
+                        audit_report: None,
+                        fair_report: None,
+                        stabilize_report: None,
                     };
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -696,9 +887,11 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .or(opt_bool(&call, "per_part")?)
                     .unwrap_or(asset.mesh.used_part_count() > 1);
                 weld_ex(&mut asset.mesh, eps, preserve);
+                asset.quad_report = None;
             }
             "repair_non_manifold" | "fix_manifold" => {
                 repair_non_manifold(&mut asset.mesh);
+                asset.quad_report = None;
             }
             "keep_largest" => {
                 let n = opt_f64_pos(&call, 0, "n")?.unwrap_or(1.0).max(1.0) as usize;
@@ -706,6 +899,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .or(opt_bool(&call, "per_part")?)
                     .unwrap_or(false);
                 prune_components_ex(&mut asset.mesh, Some(n), 0.0, preserve);
+                asset.quad_report = None;
             }
             "prune_small" => {
                 let min_ratio = opt_f64_pos(&call, 0, "min_ratio")?.unwrap_or(0.01);
@@ -713,13 +907,16 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .or(opt_bool(&call, "per_part")?)
                     .unwrap_or(asset.mesh.used_part_count() > 1);
                 prune_components_ex(&mut asset.mesh, None, min_ratio, preserve);
+                asset.quad_report = None;
             }
             "fix_normals" => {
                 fix_normals(&mut asset.mesh);
+                asset.quad_report = None;
             }
             "fill_holes" => {
                 let max_edges = opt_f64_pos(&call, 0, "max_edges")?.unwrap_or(512.0).max(3.0) as usize;
                 fill_holes(&mut asset.mesh, max_edges);
+                asset.quad_report = None;
             }
             "rotate" | "rot" => {
                 let rx = opt_f64(&call, "x")?.or(opt_f64_pos(&call, 0, "x")?).unwrap_or(0.0);
@@ -766,6 +963,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 }
                 if sx * sy * sz < 0.0 {
                     fix_normals(&mut asset.mesh);
+                    asset.quad_report = None;
                 }
                 if let Some(ref mut hm) = asset.high_mesh {
                     let hm_mut = Arc::make_mut(hm);
@@ -838,6 +1036,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.bake_report = None;
                 asset.hull_report = None;
                 asset.physics_report = None;
+                asset.quad_report = None;
             }
             "simplify_planar" | "planar_simplify" => {
                 if asset.high_mesh.is_none() {
@@ -854,6 +1053,32 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.bake_report = None;
                 asset.hull_report = None;
                 asset.physics_report = None;
+                asset.quad_report = None;
+            }
+            "subdivide" | "subdiv" | "loop_subdivide" => {
+                let levels = opt_f64_pos(&call, 0, "levels")?
+                    .or(opt_f64(&call, "level")?)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 4.0) as usize;
+                let compensate = opt_bool(&call, "compensate")?.unwrap_or(true);
+                let crease_angle_deg = opt_f64(&call, "crease")?
+                    .or(opt_f64(&call, "crease_angle")?);
+                let wpi_iters = opt_f64(&call, "iters")?.unwrap_or(12.0).max(1.0) as usize;
+                subdivide_loop(
+                    &mut asset.mesh,
+                    SubdivOptions {
+                        levels,
+                        compensate,
+                        crease_angle_deg,
+                        wpi_iters,
+                    },
+                );
+                // UVs and vertex colors are smoothly subdivided & preserved!
+                asset.bake_report = None;
+                asset.hull_report = None;
+                asset.physics_report = None;
+                asset.quad_report = None;
+                asset.local_report = None;
             }
             "remesh" | "retopo" => {
                 if asset.high_mesh.is_none() {
@@ -868,6 +1093,87 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.bake_report = None;
                 asset.hull_report = None;
                 asset.physics_report = None;
+                asset.quad_report = None;
+                asset.local_report = None;
+            }
+            "local_remesh" | "local_refine" | "refine_local" => {
+                if asset.high_mesh.is_none() {
+                    asset.high_mesh = Some(Arc::new(asset.mesh.clone()));
+                }
+                let selection = if let Some(part_v) = call.kw.get("part") {
+                    LocalSelection::Part(part_v.as_str()?)
+                } else if let Some(r) = opt_f64(&call, "radius")? {
+                    let cx = opt_f64(&call, "cx")?.unwrap_or(0.0);
+                    let cy = opt_f64(&call, "cy")?.unwrap_or(0.0);
+                    let cz = opt_f64(&call, "cz")?.unwrap_or(0.0);
+                    LocalSelection::Sphere { center: Vec3::new(cx, cy, cz), radius: r }
+                } else if call.kw.contains_key("min_x")
+                    || call.kw.contains_key("max_x")
+                    || call.kw.contains_key("min_y")
+                    || call.kw.contains_key("max_y")
+                    || call.kw.contains_key("min_z")
+                    || call.kw.contains_key("max_z")
+                {
+                    let min = Vec3::new(
+                        opt_f64(&call, "min_x")?.unwrap_or(f64::NEG_INFINITY),
+                        opt_f64(&call, "min_y")?.unwrap_or(f64::NEG_INFINITY),
+                        opt_f64(&call, "min_z")?.unwrap_or(f64::NEG_INFINITY),
+                    );
+                    let max = Vec3::new(
+                        opt_f64(&call, "max_x")?.unwrap_or(f64::INFINITY),
+                        opt_f64(&call, "max_y")?.unwrap_or(f64::INFINITY),
+                        opt_f64(&call, "max_z")?.unwrap_or(f64::INFINITY),
+                    );
+                    LocalSelection::Box { min, max }
+                } else {
+                    let mode = call
+                        .kw
+                        .get("select")
+                        .or_else(|| call.kw.get("mode"))
+                        .or_else(|| call.pos.first())
+                        .and_then(|v| v.as_str().ok())
+                        .unwrap_or_else(|| "auto".to_string());
+                    match mode.to_ascii_lowercase().as_str() {
+                        "auto" | "defects" | "all" => LocalSelection::AutoDefects,
+                        "intersections" | "self_intersections" | "si" => LocalSelection::SelfIntersections,
+                        "slivers" | "quality" => LocalSelection::Slivers,
+                        "holes" | "boundary" => LocalSelection::Holes,
+                        other => return Err(format!("unknown local_remesh select mode '{other}' (expected auto|intersections|slivers|holes, or part=/radius=/min_z=/max_z=)")),
+                    }
+                };
+                let rings = opt_f64(&call, "rings")?.unwrap_or(1.0).max(0.0) as usize;
+                let iters = opt_f64(&call, "iters")?.unwrap_or(3.0).max(1.0) as usize;
+                let target_edge_len = opt_f64(&call, "edge_len")?;
+                let density = opt_f64(&call, "density")?.unwrap_or(1.0);
+                let sliver_thresh = opt_f64(&call, "sliver")?.unwrap_or(0.30);
+                let smooth = opt_f64(&call, "smooth")?.unwrap_or(0.35);
+                let project = opt_bool(&call, "project")?.unwrap_or(true);
+                let fill_open_holes = opt_bool(&call, "fill_holes")?.unwrap_or(true);
+                let max_hole_edges = opt_f64(&call, "max_edges")?.unwrap_or(128.0).max(3.0) as usize;
+
+                let lr = local_remesh(
+                    &mut asset.mesh,
+                    &LocalRemeshOptions {
+                        selection,
+                        rings,
+                        iters,
+                        target_edge_len,
+                        density,
+                        sliver_thresh,
+                        smooth,
+                        project,
+                        fill_open_holes,
+                        max_hole_edges,
+                    },
+                );
+                asset.local_report = Some(Arc::new(lr));
+                if !asset.mesh.has_uvs() {
+                    asset.uv_report = None;
+                }
+                asset.bake_report = None;
+                asset.hull_report = None;
+                asset.physics_report = None;
+                asset.quad_report = None;
             }
             "voxel_remesh" | "remesh_voxel" | "solidify_soup" => {
                 if asset.high_mesh.is_none() {
@@ -883,6 +1189,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.bake_report = None;
                 asset.hull_report = None;
                 asset.physics_report = None;
+                asset.quad_report = None;
             }
             "decimate" => {
                 if asset.high_mesh.is_none() {
@@ -894,6 +1201,26 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 decimate_qem(&mut asset.mesh, target);
                 asset.uv_report = None;
                 asset.bake_report = None;
+                asset.quad_report = None;
+            }
+            "quadrify" | "to_quads" | "quads" => {
+                let max_angle_deg = opt_f64(&call, "angle")?
+                    .or(opt_f64(&call, "max_angle")?)
+                    .or(opt_f64_pos(&call, 0, "angle")?)
+                    .unwrap_or(30.0);
+                let min_corner_deg = opt_f64(&call, "min_corner")?.unwrap_or(25.0);
+                let max_corner_deg = opt_f64(&call, "max_corner")?.unwrap_or(155.0);
+                let preserve_uvs = opt_bool(&call, "preserve_uvs")?.unwrap_or(true);
+                let qr = quadrify_mesh(
+                    &asset.mesh,
+                    QuadOptions {
+                        max_angle_deg,
+                        min_corner_deg,
+                        max_corner_deg,
+                        preserve_uvs,
+                    },
+                );
+                asset.quad_report = Some(Arc::new(qr));
             }
             "lod" => {
                 let mut new_lods = Vec::new();
@@ -953,6 +1280,74 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let mass = opt_f64(&call, "mass")?;
                 let pr = compute_physics_report(&asset.mesh, density, mass);
                 asset.physics_report = Some(Arc::new(pr));
+            }
+            "stabilize" | "make_it_stand" => {
+                let strength = opt_f64(&call, "strength")?
+                    .or(opt_f64_pos(&call, 0, "strength")?)
+                    .unwrap_or(1.0);
+                let min_margin = opt_f64(&call, "margin")?
+                    .or(opt_f64(&call, "min_margin")?)
+                    .unwrap_or(0.0);
+                let preserve_volume = opt_bool(&call, "preserve_volume")?.unwrap_or(true);
+                let sr = stabilize_mesh(
+                    &mut asset.mesh,
+                    StabilizeOptions {
+                        strength,
+                        min_margin,
+                        preserve_volume,
+                    },
+                );
+                asset.stabilize_report = Some(Arc::new(sr));
+                asset.physics_report = Some(Arc::new(compute_physics_report(&asset.mesh, None, None)));
+                asset.hull_report = None;
+                asset.audit_report = None;
+            }
+            "fair" | "willmore" | "smooth" => {
+                let iters = opt_f64_pos(&call, 0, "iters")?
+                    .or(opt_f64(&call, "steps")?)
+                    .unwrap_or(3.0)
+                    .clamp(1.0, 16.0) as usize;
+                let tau = opt_f64(&call, "tau")?.unwrap_or(0.0025);
+                let restore = opt_f64(&call, "restore")?.unwrap_or(0.35);
+                let crease_deg = if let Some(b) = call.kw.get("crease").and_then(|v| v.as_bool().ok()) {
+                    if b { Some(60.0) } else { None }
+                } else {
+                    Some(opt_f64(&call, "crease")?.or(opt_f64(&call, "crease_deg")?).unwrap_or(60.0))
+                };
+                let pin_base = opt_bool(&call, "pin_base")?.unwrap_or(true);
+                let preserve_volume = opt_bool(&call, "preserve_volume")?.unwrap_or(true);
+                let fr = fair_mesh(
+                    &mut asset.mesh,
+                    FairOptions {
+                        iters,
+                        tau,
+                        restore,
+                        crease_deg,
+                        pin_base,
+                        preserve_volume,
+                    },
+                );
+                asset.fair_report = Some(Arc::new(fr));
+                asset.physics_report = None;
+                asset.hull_report = None;
+                asset.audit_report = None;
+            }
+            "audit" | "tier0" => {
+                let gap_tol_ratio = opt_f64(&call, "gap_tol")?.unwrap_or(0.004);
+                let macro_share_thresh = opt_f64(&call, "macro_share")?.unwrap_or(0.005);
+                let crease_deg = opt_f64(&call, "crease")?.unwrap_or(45.0);
+                let sym_samples = opt_f64(&call, "samples")?.unwrap_or(512.0) as usize;
+                let ar = audit_mesh(
+                    &asset.mesh,
+                    AuditOptions {
+                        gap_tol_ratio,
+                        macro_share_thresh,
+                        crease_deg,
+                        sym_samples,
+                        max_si_pairs: 250_000,
+                    },
+                );
+                asset.audit_report = Some(Arc::new(ar));
             }
             other => return Err(format!("unknown operation '{other}'")),
         }
@@ -1067,19 +1462,31 @@ Conditioning Pipeline (pure-Rust, zero external deps):
   | simplify_planar(angle=2.0, tol=1e-4)  # collapse coplanar/collinear facets preserving CAD corners
   | normalize(height=1.8, center=true, ground=true)
   | remesh(tris=800, iters=3)             # crease-preserving Botsch-Kobbelt remesh + BVH projection
+  | subdivide(levels=1, compensate=true, crease=none) # shrinkage-compensated Loop subdivision (Deng & Ma / Kiln Sec. 3.1)
+  | local_remesh(select="auto", rings=1, iters=3, density=1.0) # K/R/U region-locked local repair/refinement (or cx/cy/cz/radius, min_z/max_z, part=)
   | voxel_remesh(res=64, smooth=2, project=true) # flood-fill SDF outer shell (kills self-intersections & internal cavities)
   | decimate(tris=1000)                   # Garland-Heckbert QEM manifold edge collapse
+  | quadrify(angle=30, min_corner=25, max_corner=155, preserve_uvs=true) # quad-dominant pairing for .obj/.usda
   | lod(0.5, 0.25)                        # generate & export QEM LOD chain (LOD1/LOD2)
   | uv_pack(angle=45, margin=0.01)        # ARAP-relaxed OBB + MaxRects BSSF UV atlas in [0,1]^2
   | bake_maps(res=256, samples=16, ao="sdf") # high->low Normal + Packed ORM + Albedo transfer in .glb
   | decompose(max_hulls=8, concavity=0.08, max_verts=32, per_part=false) # PCA+axis CoACD-style hulls
   | physics(density=auto, mass=auto)      # exact polyhedral mass, CoM, 3x3 inertia & tipping stability
+  | stabilize(strength=1.0, margin=0.0)   # Make-It-Stand base-anchored shear -> statically stable
+  | fair(iters=3, tau=0.0025, restore=0.35, crease=60, pin_base=true) # volume-preserving cotangent fairing
+  | audit(gap_tol=0.004, crease=45)       # spatial contact graph, split self-intersections, panel RMS & symmetry
 
 Strict Game-Ready Contracts (standalone or piped `| assert(...)`, auto-rollback on fail):
   assert watertight                       # WT=ok, B=0, NM=0, WC=0
   assert grounded                         # min.z == 0
   assert stable                           # CoM projects inside 2D ground support hull
   assert components == 1
+  assert contact_islands == 1             # multi-part spatial contact graph (0 detached islands)
+  assert floating_parts == 0              # catches macro detached parts & <=0.5% micro debris
+  assert within_intersections == 0        # within-component self-intersections (split from cross_intersections)
+  assert panel_rms_deg <= 12.0            # smooth-panel dihedral RMS (masking >=45 deg CAD creases)
+  assert sym_err <= 0.03                  # bilateral reflection symmetry error / diag
+  assert tip_angle_deg >= 5.0             # static tipping margin angle (degrees)
   assert tris <= 1500
   assert hulls <= 8
   assert concavity <= 0.15
@@ -1089,6 +1496,12 @@ Strict Game-Ready Contracts (standalone or piped `| assert(...)`, auto-rollback 
   assert mass <= 10.0
   assert support_margin >= 0.01
   assert self_intersections == 0
+  assert quad_ratio >= 0.70
+  assert quad_ang_out <= 5.0
+  assert ic >= 99.9
+  assert val_irr <= 0.25
+  assert sl_1k == 0
+  assert zf_pct == 0
 "#
 }
 
@@ -1238,5 +1651,41 @@ assert tris <= 5
             true,
         );
         assert!(vx.ok, "voxel_remesh DSL pipeline failed:\n{}", vx.summary);
+
+        // Verify quadrify() DSL op, telemetry, JSON output, and strict contracts
+        let qres = s.eval(
+            r#"q = scan_fixture("statue", subdiv=5) | weld() | fix_normals() | normalize(height=1.8) | uv_pack(angle=45, margin=0.01) | quadrify(angle=30) | assert(watertight) | assert(quad_ratio >= 0.70) | assert(quad_ang_out <= 5.0)"#,
+            true,
+        );
+        assert!(qres.ok, "quadrify DSL pipeline failed:\n{}", qres.summary);
+        assert!(qres.summary.contains("quads: count="), "summary must report quads:\n{}", qres.summary);
+        assert!(qres.json.contains("\"quads\":{\"count\":"), "JSON must include quads telemetry:\n{}", qres.json);
+
+        // Verify K/R/U local_remesh() DSL op (holes + spatial sphere), telemetry, JSON, and IC==100 contract
+        let lres = s.eval(
+            r#"l = scan_fixture("statue", subdiv=6, holes=3, floaters=2) | weld() | keep_largest(1) | fix_normals() | normalize(height=1.8) | local_remesh(select="holes", rings=1, iters=3) | assert(watertight) | assert(ic == 100) | assert(protected_faces > 150)"#,
+            true,
+        );
+        assert!(lres.ok, "local_remesh(holes) DSL pipeline failed:\n{}", lres.summary);
+        assert!(lres.summary.contains("local: K=") && lres.summary.contains("IC=100.0%"), "summary must report local K/R/U:\n{}", lres.summary);
+        assert!(lres.json.contains("\"local\":{\"protected_faces\":"), "JSON must include local telemetry:\n{}", lres.json);
+
+        let sp = s.eval(
+            r#"| uv_pack(angle=45, margin=0.01) | local_remesh(cx=0, cy=0, cz=1.5, radius=0.30, density=1.6, iters=2) | assert(watertight) | assert(ic == 100)"#,
+            true,
+        );
+        assert!(sp.ok, "local_remesh(sphere) DSL pipeline failed:\n{}", sp.summary);
+        assert!(s.asset.mesh.has_uvs(), "spatial local_remesh must preserve existing UVs");
+
+        // Verify shrinkage-compensated Loop subdivide() op + UV preservation
+        let sub = s.eval(
+            r#"s = scan_fixture("statue", subdiv=4) | weld() | fix_normals() | normalize(height=1.8) | uv_pack(angle=45) | subdivide(levels=2, compensate=true) | assert(watertight) | assert(val_irr <= 0.15) | assert(sl_1k == 0) | assert(zf_pct == 0)"#,
+            true,
+        );
+        assert!(sub.ok, "subdivide() + Kiln A.3 asserts failed:\n{}", sub.summary);
+        assert!(sub.summary.contains("topo: val_irr=") && sub.summary.contains("sl_1k="));
+        assert!(sub.json.contains("\"valence_irregularity\":") && sub.json.contains("\"small_loops_per_1k\":") && sub.json.contains("\"zero_face_pct\":"));
+        assert!(s.asset.mesh.has_uvs(), "subdivide() must preserve UVs");
+        assert!(s.asset.mesh.tris.len() >= 1000);
     }
 }

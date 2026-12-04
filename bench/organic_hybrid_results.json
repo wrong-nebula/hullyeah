@@ -1,0 +1,97 @@
+{
+  "label": "hybrid_cad_cc0",
+  "held_out_meshes": 48,
+  "gen_seconds": 5.69,
+  "watertight_pct": 100.0,
+  "uv_hull": {
+    "mean_uv_cov_pct": 52.58,
+    "mean_uv_texel_cv": 0.0433,
+    "zero_overlap_pct": 100.0,
+    "mean_hull_concavity_pct": 20.63,
+    "mean_hull_count": 5.71,
+    "mean_pipe_ms": 519.06,
+    "by_family": {
+      "sculpt_bust": {
+        "n": 6,
+        "uv_cov_pct": 56.6,
+        "hull_conc_pct": 3.72,
+        "mean_ms": 149.09
+      },
+      "organic_rock": {
+        "n": 6,
+        "uv_cov_pct": 57.93,
+        "hull_conc_pct": 11.44,
+        "mean_ms": 176.05
+      },
+      "seashell_horn": {
+        "n": 6,
+        "uv_cov_pct": 50.56,
+        "hull_conc_pct": 13.52,
+        "mean_ms": 379.42
+      },
+      "organic_torus_knot": {
+        "n": 6,
+        "uv_cov_pct": 45.44,
+        "hull_conc_pct": 65.65,
+        "mean_ms": 1596.33
+      },
+      "mushroom_flora": {
+        "n": 6,
+        "uv_cov_pct": 61.44,
+        "hull_conc_pct": 4.95,
+        "mean_ms": 43.57
+      },
+      "sculpted_amphora": {
+        "n": 6,
+        "uv_cov_pct": 54.58,
+        "hull_conc_pct": 0.13,
+        "mean_ms": 43.0
+      },
+      "creature_quadruped": {
+        "n": 6,
+        "uv_cov_pct": 47.83,
+        "hull_conc_pct": 24.58,
+        "mean_ms": 754.24
+      },
+      "tree_coral": {
+        "n": 6,
+        "uv_cov_pct": 46.23,
+        "hull_conc_pct": 41.05,
+        "mean_ms": 1010.83
+      }
+    }
+  },
+  "qem": {
+    "lod_240": {
+      "evaluated": 48,
+      "target_tris": 240,
+      "rms_pct_diag": 0.3981,
+      "p95_pct_diag": 0.7986,
+      "max_pct_diag": 1.655,
+      "normal_err_deg": 20.932,
+      "vol_err_pct": 5.109
+    },
+    "lod_120": {
+      "evaluated": 48,
+      "target_tris": 120,
+      "rms_pct_diag": 0.7664,
+      "p95_pct_diag": 1.5133,
+      "max_pct_diag": 3.1988,
+      "normal_err_deg": 27.299,
+      "vol_err_pct": 12.845
+    }
+  },
+  "ao": {
+    "evaluated": 32,
+    "resolution": 128,
+    "mae": 0.0327,
+    "rmse": 0.0603,
+    "psnr_db": 24.77,
+    "pearson_r": 0.9397,
+    "crease_mae": 0.0987,
+    "bias": -0.0189,
+    "fast_sdf_ms": 210.8,
+    "raytrace_64_ms": 1372.09,
+    "speedup_vs_rt64": 6.51
+  }
+}

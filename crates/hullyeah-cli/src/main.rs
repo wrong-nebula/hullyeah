@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hullyeah_core::io::{
     export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
     export_normal_png, export_obj, export_orm_png, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_urdf, export_usda,
+    export_svg_sheet, export_urdf, export_usda, export_zebra_png,
 };
 use hullyeah_core::mesh::AssetState;
 use hullyeah_lang::{gbnf_grammar, scale_asset_uniform, spec_text, unit_to_meters, Session};
@@ -161,6 +161,7 @@ fn run_eval(args: &[String]) {
             "--mjcf" | "--xml" => outputs.push(("mjcf".to_string(), require_arg(args, &mut i, "--mjcf"))),
             "--urdf" => outputs.push(("urdf".to_string(), require_arg(args, &mut i, "--urdf"))),
             "--render" | "--png" => outputs.push(("png".to_string(), require_arg(args, &mut i, "--png"))),
+            "--zebra" => outputs.push(("zebra_png".to_string(), require_arg(args, &mut i, "--zebra"))),
             "--draw" | "--svg" => outputs.push(("svg".to_string(), require_arg(args, &mut i, "--svg"))),
             "--normal-map" => outputs.push(("normal_png".to_string(), require_arg(args, &mut i, "--normal-map"))),
             "--ao-map" => outputs.push(("ao_png".to_string(), require_arg(args, &mut i, "--ao-map"))),
@@ -346,6 +347,7 @@ fn encode_export(
         "urdf" => Ok(export_urdf(asset, "").into_bytes()),
         "svg" => Ok(export_svg_sheet(asset).into_bytes()),
         "png" | "studio" => Ok(export_studio_png(asset, 760, 560)),
+        "zebra_png" | "zebra" => Ok(export_zebra_png(asset, 760, 560)),
         "normal_png" => export_normal_png(asset),
         "ao_png" => export_ao_png(asset),
         "albedo_png" => export_albedo_png(asset),
@@ -375,7 +377,8 @@ STREAMING & EXPORTS (pass `-` as path to stream raw bytes to stdout; diagnostics
   --mjcf / --xml <file|->          Export self-contained MuJoCo 3.x MJCF with exact inertia & hulls
   --urdf <file|->                  Export ROS / Gazebo / Isaac Lab URDF with exact inertia tensors
   --draw / --svg <file|->          Export UV atlas & telemetry SVG sheet
-  --render / --png <file|->        Export zero-GPU 4-view studio PNG (Mesh|Hulls|Front|UV)
+  --render / --png <file|->        Export zero-GPU 4-view warm studio clay PNG (Mesh|Hulls/Zebra|Front|UV)
+  --zebra <file|->                 Export 4-view Class-A diagnostic PNG (Zebra Front/Rear|Contact AO|Curvature H)
   --normal-map / --ao-map / --orm-map / --albedo-map <file|->
 
 EXIT CODES:

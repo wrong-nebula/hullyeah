@@ -155,6 +155,10 @@ impl Aabb {
         }
     }
 
+    pub fn diagonal(&self) -> f64 {
+        self.size().len()
+    }
+
     pub fn center(&self) -> Vec3 {
         if self.is_valid() {
             (self.min + self.max) * 0.5

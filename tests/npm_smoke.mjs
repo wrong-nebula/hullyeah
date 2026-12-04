@@ -73,6 +73,50 @@ const pngBytes = await exportAsset(script, "png");
 assert.deepEqual([...pngBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 assert.ok(pngBytes.length < 300_000, `Compressed studio PNG expected <300KB, got ${pngBytes.length}B`);
 
+// Test WASM quadrify() + native quad OBJ/USDA export
+const quadScript = `
+box = scan_fixture("crate", subdiv=4)
+  | weld(eps=1e-4)
+  | fix_normals()
+  | normalize(height=1.0)
+  | uv_pack(angle=45, margin=0.01)
+  | quadrify(angle=30)
+assert watertight
+assert quad_ratio >= 0.99
+assert quad_ang_out <= 0.1
+`;
+const qRes = await evalPipe(quadScript, { strict: true });
+assert.equal(qRes.ok, true, `WASM quadrify failed:\n${qRes.text}`);
+assert.ok(qRes.text.includes("quads: count="), `Expected quads telemetry:\n${qRes.text}`);
+const qObj = new TextDecoder().decode(await exportAsset(quadScript, "obj"));
+assert.ok(qObj.split("\n").some((l) => l.startsWith("f ") && l.split(/\s+/).length === 5), "OBJ must emit native 4-vertex quads");
+const qUsda = new TextDecoder().decode(await exportAsset(quadScript, "usda"));
+assert.ok(qUsda.includes("int[] faceVertexCounts = [4, 4,"), "USDA must emit native quad faceVertexCounts");
+
+// Test WASM K/R/U local_remesh()
+const localScript = `
+s = scan_fixture("statue", subdiv=6, holes=3, floaters=2)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | normalize(height=1.8)
+  | local_remesh(select="holes", rings=1, iters=3)
+assert watertight
+assert ic == 100
+assert protected_faces > 150
+`;
+const lRes = await evalPipe(localScript, { strict: true });
+assert.equal(lRes.ok, true, `WASM local_remesh failed:\n${lRes.text}`);
+assert.ok(lRes.text.includes("local: K=") && lRes.text.includes("IC=100.0%"), `Expected local K/R/U telemetry:\n${lRes.text}`);
+
+// Test WASM shrinkage-compensated Loop subdivide()
+const subRes = await evalPipe(
+  's = scan_fixture("statue", subdiv=4) | weld() | fix_normals() | normalize(height=1.8) | subdivide(levels=2, compensate=true) | assert(watertight)',
+  { strict: true }
+);
+assert.equal(subRes.ok, true, `WASM subdivide failed:\n${subRes.text}`);
+assert.ok(subRes.text.includes("WT=ok"));
+
 // Test WASM binary GLB ingestion round-trip & O(1) tx checkpoint/rollback/undo!
 const s = engine.createSession();
 const loaded = s.loadMesh("reloaded", "glb", glbBytes);
