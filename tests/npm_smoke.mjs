@@ -117,6 +117,31 @@ const subRes = await evalPipe(
 assert.equal(subRes.ok, true, `WASM subdivide failed:\n${subRes.text}`);
 assert.ok(subRes.text.includes("WT=ok"));
 
+// Test WASM fair() + stabilize() + audit() + zebra_png lens
+const formScript = `
+f = scan_fixture("statue", subdiv=5, noise=0.01, holes=2, floaters=2)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes()
+  | normalize(height=1.8, center=true, ground=true)
+  | flatten_base(tol=0.06)
+  | fair(iters=3, tau=0.0025, restore=0.35)
+  | stabilize()
+  | audit()
+assert watertight
+assert grounded
+assert stable
+assert contact_islands == 1
+assert floating_parts == 0
+assert within_intersections == 0
+`;
+const fRes = await evalPipe(formScript, { strict: true });
+assert.equal(fRes.ok, true, `WASM fair/stabilize/audit failed:\n${fRes.text}`);
+assert.ok(fRes.text.includes("fair: iters=") && fRes.text.includes("stabilize: margin=") && fRes.text.includes("audit: islands=1"));
+const zebraBytes = await exportAsset(formScript, "zebra_png");
+assert.deepEqual([...zebraBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+
 // Test WASM binary GLB ingestion round-trip & O(1) tx checkpoint/rollback/undo!
 const s = engine.createSession();
 const loaded = s.loadMesh("reloaded", "glb", glbBytes);

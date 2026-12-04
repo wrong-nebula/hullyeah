@@ -251,12 +251,14 @@ fn build_cotangent_laplacian(verts: &[Vec3], tris: &[[usize; 3]]) -> CotLaplacia
     CotLaplacian { diag, off, mass }
 }
 
-/// Solve SPD system `(M + alpha * L) x = rhs` via Jacobi-preconditioned Conjugate Gradient.
+/// Solve SPD system `(M + alpha * L) x = rhs` via Jacobi-preconditioned Conjugate Gradient,
+/// enforcing exact Dirichlet boundary conditions `x[i] = x0[i]` wherever `pinned[i]` is true.
 fn solve_spd_cg(
     lap: &CotLaplacian,
     alpha: f64,
     rhs: &[f64],
     x0: &[f64],
+    pinned: &[bool],
     max_iters: usize,
 ) -> Vec<f64> {
     let n = rhs.len();
@@ -269,18 +271,24 @@ fn solve_spd_cg(
 
     let mut rhs_norm2 = 0.0_f64;
     for i in 0..n {
+        if pinned[i] {
+            continue;
+        }
         let d = (lap.mass[i] + alpha * lap.diag[i]).max(1e-24);
         inv_d[i] = 1.0 / d;
         rhs_norm2 += rhs[i] * rhs[i];
     }
     if rhs_norm2 <= 1e-30 {
-        return vec![0.0; n];
+        return x;
     }
     let tol2 = 1e-12 * rhs_norm2;
 
-    // r = rhs - A * x
+    // r = rhs - A * x on free DOFs, r = 0 on pinned Dirichlet DOFs
     let mut rz = 0.0_f64;
     for i in 0..n {
+        if pinned[i] {
+            continue;
+        }
         let mut ax = (lap.mass[i] + alpha * lap.diag[i]) * x[i];
         for &(j, w) in &lap.off[i] {
             ax -= alpha * w * x[j];
@@ -298,6 +306,9 @@ fn solve_spd_cg(
         }
         let mut pap = 0.0_f64;
         for i in 0..n {
+            if pinned[i] {
+                continue;
+            }
             let mut v = (lap.mass[i] + alpha * lap.diag[i]) * p[i];
             for &(j, w) in &lap.off[i] {
                 v -= alpha * w * p[j];
@@ -311,6 +322,9 @@ fn solve_spd_cg(
         let step = rz / pap;
         let mut rz_new = 0.0_f64;
         for i in 0..n {
+            if pinned[i] {
+                continue;
+            }
             x[i] += step * p[i];
             r[i] -= step * ap[i];
             z[i] = inv_d[i] * r[i];
@@ -318,6 +332,9 @@ fn solve_spd_cg(
         }
         let beta = rz_new / rz;
         for i in 0..n {
+            if pinned[i] {
+                continue;
+            }
             p[i] = z[i] + beta * p[i];
         }
         rz = rz_new;
@@ -515,7 +532,7 @@ pub fn fair_mesh(mesh: &mut Mesh, opts: FairOptions) -> FairReport {
         }
     }
 
-    // Combined displacement mask (base pin * C0 crease protection).
+    // Combined displacement mask (base pin * C0 crease protection) + Dirichlet pin flags.
     let mut move_mask = base_mask.clone();
     if crease_thresh < 179.0 {
         for i in 0..n {
@@ -524,6 +541,7 @@ pub fn fair_mesh(mesh: &mut Mesh, opts: FairOptions) -> FairReport {
             }
         }
     }
+    let pinned: Vec<bool> = move_mask.iter().map(|&m| m <= 1e-9).collect();
     let _ = crease_verts;
 
     // Median edge length for safe step clamping (prevents fold-overs on dense areas).
@@ -561,10 +579,10 @@ pub fn fair_mesh(mesh: &mut Mesh, opts: FairOptions) -> FairReport {
             rhs_y[i] = lap.mass[i] * p.y;
             rhs_z[i] = lap.mass[i] * p.z;
         }
-        // Stage 1: SPD implicit cotangent diffusion (M + tau * L) V_smooth = M V
-        let sx = solve_spd_cg(&lap, tau_eff, &rhs_x, &x0, 40);
-        let sy = solve_spd_cg(&lap, tau_eff, &rhs_y, &y0, 40);
-        let sz = solve_spd_cg(&lap, tau_eff, &rhs_z, &z0, 40);
+        // Stage 1: SPD implicit cotangent diffusion (M + tau * L) V_smooth = M V (Dirichlet-pinned on creases/base)
+        let sx = solve_spd_cg(&lap, tau_eff, &rhs_x, &x0, &pinned, 40);
+        let sy = solve_spd_cg(&lap, tau_eff, &rhs_y, &y0, &pinned, 40);
+        let sz = solve_spd_cg(&lap, tau_eff, &rhs_z, &z0, &pinned, 40);
 
         let mut dx = vec![0.0_f64; n];
         let mut dy = vec![0.0_f64; n];
@@ -590,9 +608,9 @@ pub fn fair_mesh(mesh: &mut Mesh, opts: FairOptions) -> FairReport {
                 rhs_y[i] = lap.mass[i] * dy[i];
                 rhs_z[i] = lap.mass[i] * dz[i];
             }
-            let mx = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_x, &dx, 35);
-            let my = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_y, &dy, 35);
-            let mz = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_z, &dz, 35);
+            let mx = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_x, &dx, &pinned, 35);
+            let my = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_y, &dy, &pinned, 35);
+            let mz = solve_spd_cg(&lap, 12.0 * tau_eff, &rhs_z, &dz, &pinned, 35);
             for i in 0..n {
                 if mx[i].is_finite() && my[i].is_finite() && mz[i].is_finite() {
                     dx[i] -= restore * mx[i];

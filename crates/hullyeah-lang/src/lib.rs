@@ -1687,5 +1687,31 @@ assert tris <= 5
         assert!(sub.json.contains("\"valence_irregularity\":") && sub.json.contains("\"small_loops_per_1k\":") && sub.json.contains("\"zero_face_pct\":"));
         assert!(s.asset.mesh.has_uvs(), "subdivide() must preserve UVs");
         assert!(s.asset.mesh.tris.len() >= 1000);
+
+        // Verify FormTaste-inspired fair(), stabilize(), and audit() DSL verbs, telemetry, JSON & asserts!
+        let ft = s.eval(
+            r#"f = scan_fixture("statue", subdiv=5, noise=0.012, holes=2, floaters=2)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes()
+  | normalize(height=1.8, center=true, ground=true)
+  | flatten_base(tol=0.06)
+  | fair(iters=3, tau=0.0025, restore=0.35, crease=60)
+  | stabilize(strength=1.0)
+  | audit()
+  | assert(watertight)
+  | assert(grounded)
+  | assert(stable)
+  | assert(contact_islands == 1)
+  | assert(floating_parts == 0)
+  | assert(within_intersections == 0)
+  | assert(tip_angle_deg > 1.0)
+  | assert(panel_rms_deg <= 25.0)"#,
+            true,
+        );
+        assert!(ft.ok, "fair/stabilize/audit DSL pipeline failed:\n{}", ft.summary);
+        assert!(ft.summary.contains("fair: iters=") && ft.summary.contains("stabilize: margin=") && ft.summary.contains("audit: islands=1"));
+        assert!(ft.json.contains("\"fair\":") && ft.json.contains("\"stabilize\":") && ft.json.contains("\"audit\":"));
     }
 }
