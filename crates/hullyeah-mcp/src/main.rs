@@ -3,14 +3,14 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
-    export_normal_png, export_obj, export_orm_png, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_urdf, export_usda, export_zebra_png,
+    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
+    export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
+    export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
 };
 use hullyeah_lang::Session;
 
 /// Compact 4-tool MCP schema strictly < 650 o200k tokens total (100% parity with `bin/hullyeah-mcp.mjs`).
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run Hullyeah-Pipe v0.3 conditioning (Z-up m; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate). Pipe(|): weld(eps,preserve_parts), repair_non_manifold, keep_largest(n,preserve_parts), prune_small(min_ratio), fix_normals, fill_holes(max_edges), rotate(x,y,z), reorient(up), align_principal(up,mode), flatten_base(tol,depth), simplify_planar(angle,tol), normalize(height,center,ground), remesh(tris,iters), subdivide(levels,compensate,crease), local_remesh(select,rings,density), voxel_remesh(res,smooth,project), decimate(tris), quadrify(angle,preserve_uvs), fair(iters,tau,restore,crease), stabilize(strength,margin), audit(gap_tol,crease), lod(0.5,0.25), uv_pack(angle,margin), bake_maps(res,samples,ao), decompose(max_hulls,concavity,max_verts,per_part), physics(density,mass). Asserts: watertight, grounded, stable, self_intersections, within_intersections, contact_islands, floating_parts, panel_rms_deg, sym_err, tip_angle_deg, components, parts, tris, val_irr, sl_1k, zf_pct, quad_ratio, quad_ang_out, ic, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional .glb/.obj/.stl to load first."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect mesh topology (WT, B, NM, C, parts, materials, quads, physics, audit, bbox, UV, maps, LODs, hulls).","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) CoW state control: checkpoint, rollback, undo, reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export .glb (multi-part+PBR/ORM+LODs+UCX_*), .obj, .stl, .usda, .tscn, .xml (MJCF), .urdf, .svg, studio/zebra .png, or normal/ao/orm/albedo PNG.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","zebra","normal","ao","orm","albedo"]}},"required":["path"]}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run Hullyeah-Pipe v0.4 (Z-up m; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate). Pipe(|): weld(eps,preserve_parts), repair_non_manifold, keep_largest(n,preserve_parts), prune_small(min_ratio), fix_normals, fill_holes(max_edges), rotate(x,y,z), reorient(up), align_principal(up,mode), flatten_base(tol,depth), simplify_planar(angle,tol), normalize(height,center,ground), remesh(tris,iters), subdivide(levels,compensate,crease), local_remesh(select,rings,density), voxel_remesh(res,smooth,project), decimate(tris), quadrify(angle,preserve_uvs,retopo), fair(iters,tau,restore,crease), stabilize(strength,margin), audit(gap_tol,crease), lod(0.5,0.25), uv_pack(angle,margin), bake_maps(res,samples,ao,gpu), decompose(max_hulls,concavity,max_verts,per_part), physics(density,mass). Asserts: watertight, grounded, stable, self_intersections, within_intersections, contact_islands, floating_parts, panel_rms_deg, sym_err, tip_angle_deg, components, parts, tris, val_irr, sl_1k, zf_pct, quad_ratio, quad_ang_out, ic, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional .glb/.obj/.stl to load first."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect mesh topology (WT, B, NM, C, parts, materials, quads, physics, audit, bbox, UV, maps, LODs, hulls).","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) CoW state control: checkpoint, rollback, undo, reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export .glb (+quantize), .usdz, .usda, .obj, .stl, .tscn, .xml (MJCF), .urdf, .svg, studio/zebra/normal/ao/orm/albedo .png.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"quantize":{"type":"boolean","default":false},"map":{"type":"string","enum":["studio","zebra","normal","ao","orm","albedo"]}},"required":["path"]}}]}"#;
 
 fn main() {
     let stdin = io::stdin();
@@ -84,9 +84,14 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
                 return ("missing 'path'".into(), true);
             };
             let hulls = args.and_then(|a| a.get("include_hulls")).and_then(|v| v.as_bool()).unwrap_or(true);
+            let quantize = args.and_then(|a| a.get("quantize")).and_then(|v| v.as_bool()).unwrap_or(false);
             let lower = path.to_ascii_lowercase();
             let res: Result<usize, String> = if lower.ends_with(".glb") {
-                let b = export_glb(&session.asset, hulls);
+                let b = export_glb_with_options(&session.asset, hulls, quantize);
+                let n = b.len();
+                fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+            } else if lower.ends_with(".usdz") {
+                let b = export_usdz(&session.asset, 1.0);
                 let n = b.len();
                 fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
             } else if lower.ends_with(".obj") {

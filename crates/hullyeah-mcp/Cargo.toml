@@ -3,11 +3,21 @@ name = "hullyeah-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-dependency pure-Rust MCP server for Hullyeah 3D mesh conditioning."
+readme = "../../README.md"
+keywords = ["3d", "mesh", "mcp", "ai-agents", "robotics"]
+categories = ["command-line-utilities", "graphics"]
+
+[features]
+default = []
+gpu = ["hullyeah-core/gpu", "hullyeah-lang/gpu"]
 
 [[bin]]
 name = "hullyeah-mcp"
 path = "src/main.rs"
 
 [dependencies]
-hullyeah-core = { path = "../hullyeah-core" }
-hullyeah-lang = { path = "../hullyeah-lang" }
+hullyeah-core = { version = "0.3.0", path = "../hullyeah-core" }
+hullyeah-lang = { version = "0.3.0", path = "../hullyeah-lang" }

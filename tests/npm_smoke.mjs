@@ -43,6 +43,15 @@ const glbBytes = await exportAsset(script, "glb");
 assert.equal(new TextDecoder().decode(glbBytes.slice(0, 4)), "glTF");
 assert.ok(new TextDecoder().decode(glbBytes).includes("_LOD1"), "WASM GLB must include LOD1");
 
+const glbQBytes = await exportAsset(script, "glb_q");
+assert.equal(new TextDecoder().decode(glbQBytes.slice(0, 4)), "glTF");
+assert.ok(new TextDecoder().decode(glbQBytes).includes("KHR_mesh_quantization"), "WASM quantized GLB must declare KHR_mesh_quantization");
+assert.ok(glbQBytes.length < glbBytes.length, "WASM quantized GLB must be smaller than unquantized GLB");
+
+const usdzBytes = await exportAsset(script, "usdz");
+assert.deepEqual([...usdzBytes.slice(0, 4)], [0x50, 0x4b, 0x03, 0x04], "WASM USDZ must start with ZIP header");
+assert.ok(new TextDecoder().decode(usdzBytes).includes("asset.usda"), "WASM USDZ must contain asset.usda");
+
 const normalBytes = await exportAsset(script, "normal_png");
 assert.deepEqual([...normalBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 

@@ -1244,6 +1244,34 @@ impl TriBvh {
         self.nodes4.is_empty()
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_buffers(&self) -> (&[u8], usize, &[u8], usize, Vec3, [f32; 3], [f32; 3], bool) {
+        const _: () = assert!(std::mem::size_of::<Bvh4Node>() == 128);
+        const _: () = assert!(std::mem::size_of::<TriPacket4>() == 192);
+        let nb = unsafe {
+            std::slice::from_raw_parts(
+                self.nodes4.as_ptr() as *const u8,
+                self.nodes4.len() * std::mem::size_of::<Bvh4Node>(),
+            )
+        };
+        let pb = unsafe {
+            std::slice::from_raw_parts(
+                self.packets.as_ptr() as *const u8,
+                self.packets.len() * std::mem::size_of::<TriPacket4>(),
+            )
+        };
+        (
+            nb,
+            self.nodes4.len(),
+            pb,
+            self.packets.len(),
+            self.origin_shift,
+            self.root_min,
+            self.root_max,
+            self.leaf_overflow.is_empty(),
+        )
+    }
+
     #[inline(always)]
     fn leaf_tri_range(&self, child: u32) -> (usize, usize) {
         let (pkt_start, pkt_count) = decode_leaf(child, &self.leaf_overflow);

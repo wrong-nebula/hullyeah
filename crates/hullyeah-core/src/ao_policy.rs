@@ -565,4 +565,30 @@ pub fn predict_sdf_ao(feat: &[f64; AO_FEATURES]) -> f64 {
     }
     predict_sdf_ao_quantized(&xq)
 }
+
+#[cfg(feature = "gpu")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GpuAoWeights {
+    pub aw1: [i8; 384],
+    pub aw2: [i8; 288],
+    pub aw3: [i8; 16], // 12 weights + 4 pad
+    pub ab1: [f32; 24],
+    pub ab2: [f32; 12],
+    pub scales: [f32; 8], // AS1, AA1, AS2, AA2, AS3, AB3, 0, 0
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn gpu_ao_weights() -> GpuAoWeights {
+    let mut aw3 = [0i8; 16];
+    aw3[..12].copy_from_slice(&AW3);
+    GpuAoWeights {
+        aw1: AW1,
+        aw2: AW2,
+        aw3,
+        ab1: AB1,
+        ab2: AB2,
+        scales: [AS1, AA1, AS2, AA2, AS3, AB3, 0.0, 0.0],
+    }
+}
 // === AO_POLICY_WEIGHTS_END ===

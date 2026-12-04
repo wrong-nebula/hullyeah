@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use hullyeah_core::bake::{bake_pbr_maps_with_mode, AoMode};
+use hullyeah_core::bake::{bake_pbr_maps_with_options, AoMode};
 use hullyeah_core::bvh::TriBvh;
 use hullyeah_core::cad::{align_principal, flatten_base, simplify_planar};
 use hullyeah_core::form::{
@@ -19,7 +19,7 @@ use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
 #[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
 use hullyeah_core::physics::compute_physics_report;
-use hullyeah_core::quad::{quadrify_mesh, QuadOptions};
+use hullyeah_core::quad::{quadrify_retopo, QuadOptions};
 use hullyeah_core::remesh::remesh_isotropic;
 use hullyeah_core::subdiv::{subdivide_loop, SubdivOptions};
 use hullyeah_core::repair::{
@@ -1211,13 +1211,17 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let min_corner_deg = opt_f64(&call, "min_corner")?.unwrap_or(25.0);
                 let max_corner_deg = opt_f64(&call, "max_corner")?.unwrap_or(155.0);
                 let preserve_uvs = opt_bool(&call, "preserve_uvs")?.unwrap_or(true);
-                let qr = quadrify_mesh(
-                    &asset.mesh,
+                let retopo = opt_bool(&call, "retopo")?.unwrap_or(false);
+                let all_quads = opt_bool(&call, "all_quads")?.unwrap_or(false);
+                let qr = quadrify_retopo(
+                    &mut asset.mesh,
                     QuadOptions {
                         max_angle_deg,
                         min_corner_deg,
                         max_corner_deg,
                         preserve_uvs,
+                        retopo,
+                        all_quads,
                     },
                 );
                 asset.quad_report = Some(Arc::new(qr));
@@ -1253,8 +1257,16 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     Some("ray") | Some("raytrace") => AoMode::Raytrace,
                     _ => AoMode::FastSdf,
                 };
+                let use_gpu = opt_bool(&call, "gpu")?.unwrap_or(false);
                 let high = asset.high_mesh.as_deref().unwrap_or(&asset.mesh);
-                let br = bake_pbr_maps_with_mode(&asset.mesh, high, res, samples, ao_mode)?;
+                let br = bake_pbr_maps_with_options(
+                    &asset.mesh,
+                    high,
+                    res,
+                    samples,
+                    ao_mode,
+                    use_gpu,
+                )?;
                 asset.bake_report = Some(Arc::new(br));
             }
             "decompose" | "hulls" => {

@@ -4,9 +4,9 @@ use std::io::{self, Read, Write};
 use std::process;
 use std::sync::Arc;
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
-    export_normal_png, export_obj, export_orm_png, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_urdf, export_usda, export_zebra_png,
+    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
+    export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
+    export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
 };
 use hullyeah_core::mesh::AssetState;
 use hullyeah_lang::{gbnf_grammar, scale_asset_uniform, spec_text, unit_to_meters, Session};
@@ -107,6 +107,7 @@ fn run_eval(args: &[String]) {
     let mut quiet = false;
     let mut ue_cm = false;
     let mut include_hulls = true;
+    let mut quantize = false;
 
     let mut in_path: Option<String> = None;
     let mut in_fmt: Option<String> = None;
@@ -129,6 +130,7 @@ fn run_eval(args: &[String]) {
             "-q" | "--quiet" => quiet = true,
             "--ue" => ue_cm = true,
             "--no-hulls" => include_hulls = false,
+            "--quantize" | "-Q" => quantize = true,
             "--in" | "-i" => in_path = Some(require_arg(args, &mut i, "--in")),
             "--in-fmt" => in_fmt = Some(require_arg(args, &mut i, "--in-fmt")),
             "--unit" | "--in-unit" => {
@@ -158,6 +160,7 @@ fn run_eval(args: &[String]) {
             "--obj" => outputs.push(("obj".to_string(), require_arg(args, &mut i, "--obj"))),
             "--stl" => outputs.push(("stl".to_string(), require_arg(args, &mut i, "--stl"))),
             "--usda" => outputs.push(("usda".to_string(), require_arg(args, &mut i, "--usda"))),
+            "--usdz" => outputs.push(("usdz".to_string(), require_arg(args, &mut i, "--usdz"))),
             "--tscn" => outputs.push(("tscn".to_string(), require_arg(args, &mut i, "--tscn"))),
             "--mjcf" | "--xml" => outputs.push(("mjcf".to_string(), require_arg(args, &mut i, "--mjcf"))),
             "--urdf" => outputs.push(("urdf".to_string(), require_arg(args, &mut i, "--urdf"))),
@@ -266,7 +269,7 @@ fn run_eval(args: &[String]) {
             } else {
                 let ext = dest.rsplit('.').next().unwrap_or("glb").to_ascii_lowercase();
                 match ext.as_str() {
-                    "glb" | "obj" | "stl" | "usda" | "tscn" | "mjcf" | "xml" | "urdf" | "svg" | "png" => ext,
+                    "glb" | "obj" | "stl" | "usda" | "usdz" | "tscn" | "mjcf" | "xml" | "urdf" | "svg" | "png" => ext,
                     _ => out_fmt_override.clone().unwrap_or_else(|| "glb".to_string()).to_ascii_lowercase(),
                 }
             }
@@ -274,7 +277,7 @@ fn run_eval(args: &[String]) {
             fmt_tag
         };
 
-        let bytes = encode_export(&export_state, &resolved_fmt, include_hulls, ue_cm).unwrap_or_else(|e| {
+        let bytes = encode_export(&export_state, &resolved_fmt, include_hulls, ue_cm, quantize).unwrap_or_else(|e| {
             eprintln!("export ({resolved_fmt}) failed: {e}");
             process::exit(1);
         });
@@ -336,13 +339,17 @@ fn encode_export(
     fmt: &str,
     include_hulls: bool,
     ue_cm: bool,
+    quantize: bool,
 ) -> Result<Vec<u8>, String> {
     match fmt {
-        "glb" => Ok(export_glb(asset, include_hulls)),
+        "glb" => Ok(export_glb_with_options(asset, include_hulls, quantize)),
+        "glb_q" | "glb-q" => Ok(export_glb_with_options(asset, include_hulls, true)),
         "obj" => Ok(export_obj(asset).into_bytes()),
         "stl" => Ok(export_stl_binary(&asset.mesh)),
         "usda" => Ok(export_usda(asset, if ue_cm { 0.01 } else { 1.0 }).into_bytes()),
         "usda_ue" => Ok(export_usda(asset, 0.01).into_bytes()),
+        "usdz" => Ok(export_usdz(asset, if ue_cm { 0.01 } else { 1.0 })),
+        "usdz_ue" => Ok(export_usdz(asset, 0.01)),
         "tscn" => Ok(export_godot_tscn(asset).into_bytes()),
         "mjcf" | "xml" => Ok(export_mujoco_mjcf(asset).into_bytes()),
         "urdf" => Ok(export_urdf(asset, "").into_bytes()),
@@ -366,6 +373,7 @@ fn run_batch(args: &[String]) {
     let mut quiet = false;
     let mut ue_cm = false;
     let mut include_hulls = true;
+    let mut quantize = false;
     let mut out_dir: Option<String> = None;
     let mut out_fmt = "glb".to_string();
     let mut jobs: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -380,6 +388,7 @@ fn run_batch(args: &[String]) {
             "-q" | "--quiet" => quiet = true,
             "--ue" => ue_cm = true,
             "--no-hulls" => include_hulls = false,
+            "--quantize" | "-Q" => quantize = true,
             "--out-dir" | "-o" => out_dir = Some(require_arg(args, &mut i, "--out-dir")),
             "--out-fmt" | "--fmt" => out_fmt = require_arg(args, &mut i, "--out-fmt").to_ascii_lowercase(),
             "--jobs" | "-j" => {
@@ -460,11 +469,13 @@ fn run_batch(args: &[String]) {
                         }
                     }
                     if let Some(ref dir) = out_dir {
-                        match encode_export(&sess.asset, &out_fmt, include_hulls, ue_cm) {
+                        match encode_export(&sess.asset, &out_fmt, include_hulls, ue_cm, quantize) {
                             Ok(out_bytes) => {
                                 let out_ext = match out_fmt.as_str() {
                                     "studio" | "normal_png" | "ao_png" | "albedo_png" | "orm_png" | "zebra_png" | "zebra" => "png",
                                     "usda_ue" => "usda",
+                                    "usdz_ue" => "usdz",
+                                    "glb_q" | "glb-q" => "glb",
                                     "mjcf" => "xml",
                                     other => other,
                                 };
@@ -523,10 +534,11 @@ USAGE:
 
 STREAMING & EXPORTS (pass `-` as path to stream raw bytes to stdout; diagnostics route to stderr):
   --out <file|-> [--out-fmt <fmt>] Auto-detects format by extension (or --out-fmt / glb for `-`)
-  --glb <file|->                   Export glTF 2.0 (multi-part + PBR/ORM + LODs + UCX_* hulls)
+  --glb <file|-> [--quantize]      Export glTF 2.0 (multi-part + PBR/ORM + LODs + UCX_*; --quantize uses KHR_mesh_quantization)
   --obj <file|->                   Export Wavefront OBJ with UVs, groups & usemtl materials
   --stl <file|->                   Export binary STL
   --usda <file|-> [--ue]           Export OpenUSD with PhysicsMassAPI + UsdPreviewSurface + hulls
+  --usdz <file|-> [--ue]           Export 64-byte-aligned USDZ bundle (USDA + embedded PBR PNGs + hulls)
   --tscn <file|->                  Export Godot 4 StaticBody3D + ConvexPolygonShape3D
   --mjcf / --xml <file|->          Export self-contained MuJoCo 3.x MJCF with exact inertia & hulls
   --urdf <file|->                  Export ROS / Gazebo / Isaac Lab URDF with exact inertia tensors

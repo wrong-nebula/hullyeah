@@ -3,5 +3,15 @@ name = "hullyeah-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+readme = "../../README.md"
+keywords = ["3d", "mesh", "gltf", "usd", "robotics"]
+categories = ["graphics", "rendering::data-formats", "simulation"]
+
+[features]
+default = []
+gpu = []
 
 [dependencies]

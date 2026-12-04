@@ -10,6 +10,7 @@ pub mod subdiv;
 pub mod uv_policy;
 pub mod uv;
 pub mod ao_policy;
+pub mod gpu;
 pub mod bake;
 pub mod hull_policy;
 pub mod hull;
@@ -1643,5 +1644,189 @@ mod tests {
             }
         }
         assert!(hits >= 20, "expected most center-aimed rays to hit shifted statue, got {hits}");
+    }
+
+    #[test]
+    fn usdz_64_byte_aligned_zip_and_pbr_textures_valid() {
+        let mut m = generate_scan_fixture("arch", 4, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.0), true, true);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+        let br = bake_pbr_maps(&m, &m, 128, 16).expect("bake must succeed");
+        let hr = decompose_convex_hulls(&m, 4, 0.08, 32);
+        let asset = AssetState {
+            mesh: m,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: Some(Arc::new(hr)),
+            uv_report: None,
+            bake_report: Some(Arc::new(br)),
+            physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
+        };
+
+        let usdz = crate::io::export_usdz(&asset, 1.0);
+        assert!(usdz.len() > 512, "USDZ bundle too small");
+        assert_eq!(&usdz[0..4], &[0x50, 0x4B, 0x03, 0x04], "must start with ZIP local file header");
+
+        // Parse every local file header and verify 64-byte payload alignment & STORE method
+        let mut off = 0usize;
+        let mut names = Vec::new();
+        while off + 30 <= usdz.len() && &usdz[off..off + 4] == &[0x50, 0x4B, 0x03, 0x04] {
+            let method = u16::from_le_bytes([usdz[off + 8], usdz[off + 9]]);
+            let comp_sz = u32::from_le_bytes([usdz[off + 18], usdz[off + 19], usdz[off + 20], usdz[off + 21]]) as usize;
+            let uncomp_sz = u32::from_le_bytes([usdz[off + 22], usdz[off + 23], usdz[off + 24], usdz[off + 25]]) as usize;
+            let name_len = u16::from_le_bytes([usdz[off + 26], usdz[off + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([usdz[off + 28], usdz[off + 29]]) as usize;
+            assert_eq!(method, 0, "USDZ must use uncompressed STORE (method 0)");
+            assert_eq!(comp_sz, uncomp_sz, "STORE sizes must match");
+            let name = std::str::from_utf8(&usdz[off + 30..off + 30 + name_len]).unwrap().to_string();
+            let payload_off = off + 30 + name_len + extra_len;
+            assert_eq!(payload_off % 64, 0, "USDZ entry '{name}' payload offset {payload_off} must be 64-byte aligned");
+            let payload = &usdz[payload_off..payload_off + comp_sz];
+            if name.ends_with(".png") {
+                assert_eq!(&payload[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "embedded PNG header invalid");
+                let dec = decode_png(payload).expect("embedded PNG must decode");
+                assert_eq!((dec.width, dec.height), (128, 128));
+            } else if name == "asset.usda" {
+                let txt = std::str::from_utf8(payload).unwrap();
+                assert!(txt.contains("UsdPreviewSurface"));
+                assert!(txt.contains("UsdUVTexture"));
+                assert!(txt.contains("@textures/normal.png@"));
+                assert!(txt.contains("PhysicsMassAPI"));
+                assert!(txt.contains("PhysicsMeshCollisionAPI"));
+            }
+            names.push(name);
+            off = payload_off + comp_sz;
+        }
+        assert_eq!(names.first().map(|s| s.as_str()), Some("asset.usda"), "USDZ entry 0 must be asset.usda");
+        assert!(names.iter().any(|n| n == "textures/normal.png"));
+        assert!(names.iter().any(|n| n == "textures/orm.png" || n == "textures/ao.png"));
+        // Central directory header follows local entries, ending with EOCD signature
+        assert_eq!(&usdz[off..off + 4], &[0x50, 0x4B, 0x01, 0x02], "central directory signature expected");
+        assert_eq!(&usdz[usdz.len() - 22..usdz.len() - 18], &[0x50, 0x4B, 0x05, 0x06], "EOCD signature expected");
+    }
+
+    #[test]
+    fn glb_khr_mesh_quantization_shrinks_geometry_and_roundtrips() {
+        let mut m = generate_scan_fixture("statue", 6, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.8), true, true);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+        let orig_tris = m.tris.len();
+        let orig_bb = m.aabb();
+
+        let asset = AssetState {
+            mesh: m,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
+        };
+
+        let raw_glb = export_glb(&asset, false);
+        let q_glb = crate::io::export_glb_quantized(&asset, false);
+        let ratio = raw_glb.len() as f64 / q_glb.len() as f64;
+        assert!(
+            ratio >= 2.0,
+            "KHR_mesh_quantization should shrink geometry GLB >=2.0x, got {ratio:.2}x (raw={}B vs q={}B)",
+            raw_glb.len(),
+            q_glb.len()
+        );
+        let q_txt = String::from_utf8_lossy(&q_glb);
+        assert!(q_txt.contains("KHR_mesh_quantization"));
+        assert!(q_txt.contains(r#""componentType":5122"#));
+        assert!(q_txt.contains(r#""componentType":5120"#));
+
+        // Round-trip quantized GLB back through parse_glb
+        let mut reloaded = crate::io::parse_glb(&q_glb, "statue_q").expect("quantized GLB must reload");
+        weld(&mut reloaded, 1e-4);
+        assert_eq!(reloaded.tris.len(), orig_tris);
+        let r_bb = reloaded.aabb();
+        assert!((r_bb.min - orig_bb.min).len() < 2e-3, "min bbox drift too large");
+        assert!((r_bb.max - orig_bb.max).len() < 2e-3, "max bbox drift too large");
+        assert!(reloaded.has_uvs(), "quantized UVs must round-trip");
+    }
+
+    #[test]
+    fn quadrify_field_aligned_retopo_and_all_quads_produce_clean_manifold_quads() {
+        let mut m = generate_scan_fixture("statue", 5, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.6), true, true);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+
+        // 1) Field-aligned retopo without midpoint split
+        let mut m_retopo = m.clone();
+        let qr_retopo = crate::quad::quadrify_retopo(
+            &mut m_retopo,
+            crate::quad::QuadOptions {
+                retopo: true,
+                all_quads: false,
+                ..Default::default()
+            },
+        );
+        assert!(qr_retopo.quad_tri_ratio >= 0.70, "expected >=70% quad pairing after retopo, got {:.2}", qr_retopo.quad_tri_ratio);
+        assert_eq!(qr_retopo.non_manifold_edges, 0);
+        assert!(m_retopo.stats().watertight, "field-aligned retopo must stay watertight");
+
+        // 2) Full 100% all-quad midpoint retopology
+        let mut m_all = m.clone();
+        let qr_all = crate::quad::quadrify_retopo(
+            &mut m_all,
+            crate::quad::QuadOptions {
+                retopo: true,
+                all_quads: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(qr_all.residual_tris.len(), 0, "all_quads must eliminate every residual triangle");
+        assert!((qr_all.quad_face_ratio - 1.0).abs() < 1e-9);
+        assert_eq!(qr_all.non_manifold_edges, 0);
+        assert!(m_all.stats().watertight, "all_quads mesh must stay watertight");
+        assert!(m_all.has_uvs(), "all_quads must preserve UVs");
+    }
+
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[test]
+    fn metal_gpu_fast_sdf_and_raytrace_ao_match_cpu() {
+        assert!(crate::gpu::gpu_available(), "Apple Metal GPU must be available on macOS with --features gpu");
+        let dev = crate::gpu::gpu_device_name().unwrap_or_default();
+        assert!(!dev.is_empty(), "Metal device name should be non-empty");
+
+        let mut m = generate_scan_fixture("statue", 5, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        fix_normals(&mut m);
+        normalize(&mut m, Some(1.6), true, true);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+
+        let cpu_sdf = crate::bake::bake_pbr_maps_with_options(&m, &m, 256, 16, crate::bake::AoMode::FastSdf, false).unwrap();
+        let gpu_sdf = crate::bake::bake_pbr_maps_with_options(&m, &m, 256, 16, crate::bake::AoMode::FastSdf, true).unwrap();
+        assert!(
+            (cpu_sdf.mean_ao - gpu_sdf.mean_ao).abs() < 0.015,
+            "Metal FastSdf AO mismatch: cpu={:.4} vs gpu={:.4} on {dev}",
+            cpu_sdf.mean_ao, gpu_sdf.mean_ao
+        );
+
+        let cpu_rt = crate::bake::bake_pbr_maps_with_options(&m, &m, 256, 32, crate::bake::AoMode::Raytrace, false).unwrap();
+        let gpu_rt = crate::bake::bake_pbr_maps_with_options(&m, &m, 256, 32, crate::bake::AoMode::Raytrace, true).unwrap();
+        assert!(
+            (cpu_rt.mean_ao - gpu_rt.mean_ao).abs() < 0.015,
+            "Metal Raytrace AO mismatch: cpu={:.4} vs gpu={:.4} on {dev}",
+            cpu_rt.mean_ao, gpu_rt.mean_ao
+        );
     }
 }

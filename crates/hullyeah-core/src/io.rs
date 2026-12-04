@@ -258,10 +258,19 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         let acc = accessors.get(acc_idx).ok_or("accessor out of bounds")?;
         let bv_idx = acc.get("bufferView").and_then(|v| v.as_usize()).ok_or("accessor missing bufferView")?;
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+        let comp = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5126);
+        let normalized = matches!(acc.get("normalized"), Some(JVal::Bool(true)));
+        let bpc = match comp {
+            5126 => 4usize,
+            5122 | 5123 => 2,
+            5120 | 5121 => 1,
+            _ => return Err(format!("unsupported POSITION componentType {comp}")),
+        };
+        let elem_sz = 3 * bpc;
         let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let bv = buffer_views.get(bv_idx).ok_or("bufferView out of bounds")?;
         let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(12).max(12);
+        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(elem_sz).max(elem_sz);
         let start = bv_off.checked_add(acc_off).ok_or("accessor offset overflow")?;
         if start >= bin.len() {
             return Err("accessor start past end of BIN chunk".into());
@@ -269,12 +278,34 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         let max_count = (bin.len() - start) / stride;
         let actual = count.min(max_count);
         let mut out = Vec::with_capacity(actual);
+        let decode_c = |ko: usize| -> f64 {
+            match comp {
+                5126 => f32::from_le_bytes([bin[ko], bin[ko + 1], bin[ko + 2], bin[ko + 3]]) as f64,
+                5122 => {
+                    let v = i16::from_le_bytes([bin[ko], bin[ko + 1]]) as f64;
+                    if normalized { (v / 32767.0).max(-1.0) } else { v }
+                }
+                5123 => {
+                    let v = u16::from_le_bytes([bin[ko], bin[ko + 1]]) as f64;
+                    if normalized { v / 65535.0 } else { v }
+                }
+                5120 => {
+                    let v = (bin[ko] as i8) as f64;
+                    if normalized { (v / 127.0).max(-1.0) } else { v }
+                }
+                5121 => {
+                    let v = bin[ko] as f64;
+                    if normalized { v / 255.0 } else { v }
+                }
+                _ => 0.0,
+            }
+        };
         for i in 0..actual {
             let o = start + i * stride;
-            if o + 12 > bin.len() { break; }
-            let x = f32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]) as f64;
-            let y = f32::from_le_bytes([bin[o + 4], bin[o + 5], bin[o + 6], bin[o + 7]]) as f64;
-            let z = f32::from_le_bytes([bin[o + 8], bin[o + 9], bin[o + 10], bin[o + 11]]) as f64;
+            if o + elem_sz > bin.len() { break; }
+            let x = decode_c(o);
+            let y = decode_c(o + bpc);
+            let z = decode_c(o + 2 * bpc);
             out.push(Vec3::new(
                 if x.is_finite() { x } else { 0.0 },
                 if y.is_finite() { y } else { 0.0 },
@@ -911,6 +942,17 @@ pub fn export_stl_binary(mesh: &Mesh) -> Vec<u8> {
 /// Export pure-Rust binary glTF 2.0 `.glb` (Y-up, normals, UVs, multi-material PBR or
 /// single-draw-call baked Normal + Packed ORM + Albedo PBR, LODs, optional `UCX_*` collision hulls).
 pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
+    export_glb_with_options(asset, include_hulls, false)
+}
+
+/// Export compact binary glTF 2.0 `.glb` using `KHR_mesh_quantization` (`i16` positions +
+/// node TRS dequantization, `i8` normalized normals/tangents, `u16` normalized UVs & indices)
+/// for ~2.3x-3.5x smaller geometry buffers with zero decoder dependencies.
+pub fn export_glb_quantized(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
+    export_glb_with_options(asset, include_hulls, true)
+}
+
+pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize: bool) -> Vec<u8> {
     let to_yup = |p: Vec3| -> [f32; 3] { [p.x as f32, p.z as f32, (-p.y) as f32] };
 
     struct MeshPack {
@@ -1130,44 +1172,171 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
     let mut scene_nodes: Vec<String> = Vec::new();
 
     for (mi, pk) in packs.iter().enumerate() {
-        let bv_pos = bvs.len();
-        let off = bin.len();
-        for v in &pk.positions { bin.extend_from_slice(&v.to_le_bytes()); }
-        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
-
-        let bv_norm = bvs.len();
-        let off = bin.len();
-        for v in &pk.normals { bin.extend_from_slice(&v.to_le_bytes()); }
-        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
-
-        let bv_uv = bvs.len();
-        let off = bin.len();
-        for v in &pk.uvs { bin.extend_from_slice(&v.to_le_bytes()); }
-        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
-
-        let acc_tan_opt = if !pk.tangents.is_empty() {
-            let bv_tan = bvs.len();
-            let off = bin.len();
-            for v in &pk.tangents { bin.extend_from_slice(&v.to_le_bytes()); }
-            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
-            let acc_tan = accs.len();
-            let vcnt = pk.positions.len() / 3;
-            accs.push(format!(r#"{{"bufferView":{bv_tan},"componentType":5126,"count":{vcnt},"type":"VEC4"}}"#));
-            Some(acc_tan)
-        } else {
-            None
-        };
-
         let vcnt = pk.positions.len() / 3;
-        let acc_pos = accs.len();
-        accs.push(format!(
-            r#"{{"bufferView":{bv_pos},"componentType":5126,"count":{vcnt},"type":"VEC3","min":[{:.4},{:.4},{:.4}],"max":[{:.4},{:.4},{:.4}]}}"#,
-            pk.min_p[0], pk.min_p[1], pk.min_p[2], pk.max_p[0], pk.max_p[1], pk.max_p[2]
-        ));
-        let acc_norm = accs.len();
-        accs.push(format!(r#"{{"bufferView":{bv_norm},"componentType":5126,"count":{vcnt},"type":"VEC3"}}"#));
-        let acc_uv = accs.len();
-        accs.push(format!(r#"{{"bufferView":{bv_uv},"componentType":5126,"count":{vcnt},"type":"VEC2"}}"#));
+        let escaped_name = json_escape_str(&pk.name);
+
+        let (acc_pos, acc_norm, acc_uv, acc_tan_opt, node_trs) = if quantize && vcnt > 0 {
+            let mut center = [0.0f64; 3];
+            let mut scale = [1.0f64; 3];
+            let mut inv_scale = [1.0f64; 3];
+            for ax in 0..3 {
+                let lo = pk.min_p[ax] as f64;
+                let hi = pk.max_p[ax] as f64;
+                center[ax] = 0.5 * (lo + hi);
+                let half = (0.5 * (hi - lo)).max(1e-6);
+                scale[ax] = half / 32767.0;
+                inv_scale[ax] = 32767.0 / half;
+            }
+
+            // POSITION: i16 VEC3 padded to 8-byte stride (glTF 2.0 4-byte alignment rule)
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let bv_pos = bvs.len();
+            let off = bin.len();
+            let mut qmin = [i16::MAX; 3];
+            let mut qmax = [i16::MIN; 3];
+            for p in pk.positions.chunks_exact(3) {
+                for ax in 0..3 {
+                    let q = (((p[ax] as f64) - center[ax]) * inv_scale[ax])
+                        .round()
+                        .clamp(-32767.0, 32767.0) as i16;
+                    qmin[ax] = qmin[ax].min(q);
+                    qmax[ax] = qmax[ax].max(q);
+                    bin.extend_from_slice(&q.to_le_bytes());
+                }
+                bin.extend_from_slice(&0i16.to_le_bytes());
+            }
+            bvs.push(format!(
+                r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"byteStride":8,"target":34962}}"#,
+                bin.len() - off
+            ));
+            let acc_pos = accs.len();
+            accs.push(format!(
+                r#"{{"bufferView":{bv_pos},"componentType":5122,"count":{vcnt},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}}"#,
+                qmin[0], qmin[1], qmin[2], qmax[0], qmax[1], qmax[2]
+            ));
+
+            // NORMAL: i8 VEC3 normalized, padded to 4-byte stride (3x smaller than f32!)
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let bv_norm = bvs.len();
+            let off = bin.len();
+            for n in pk.normals.chunks_exact(3) {
+                let qx = (n[0] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                let qy = (n[1] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                let qz = (n[2] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                bin.push(qx as u8);
+                bin.push(qy as u8);
+                bin.push(qz as u8);
+                bin.push(0);
+            }
+            bvs.push(format!(
+                r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"byteStride":4,"target":34962}}"#,
+                bin.len() - off
+            ));
+            let acc_norm = accs.len();
+            accs.push(format!(
+                r#"{{"bufferView":{bv_norm},"componentType":5120,"normalized":true,"count":{vcnt},"type":"VEC3"}}"#
+            ));
+
+            // TEXCOORD_0: u16 VEC2 normalized when in [0, 1], else f32 fallback
+            let uv_in_unit = pk.uvs.iter().all(|&u| u >= -1e-4 && u <= 1.0 + 1e-4);
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let bv_uv = bvs.len();
+            let off = bin.len();
+            let acc_uv = accs.len();
+            if uv_in_unit {
+                for &u in &pk.uvs {
+                    let q = (u.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                    bin.extend_from_slice(&q.to_le_bytes());
+                }
+                bvs.push(format!(
+                    r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#,
+                    bin.len() - off
+                ));
+                accs.push(format!(
+                    r#"{{"bufferView":{bv_uv},"componentType":5123,"normalized":true,"count":{vcnt},"type":"VEC2"}}"#
+                ));
+            } else {
+                for &u in &pk.uvs {
+                    bin.extend_from_slice(&u.to_le_bytes());
+                }
+                bvs.push(format!(
+                    r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#,
+                    bin.len() - off
+                ));
+                accs.push(format!(
+                    r#"{{"bufferView":{bv_uv},"componentType":5126,"count":{vcnt},"type":"VEC2"}}"#
+                ));
+            }
+
+            // TANGENT: i8 VEC4 normalized (4x smaller than f32!)
+            let acc_tan_opt = if !pk.tangents.is_empty() {
+                while bin.len() % 4 != 0 { bin.push(0); }
+                let bv_tan = bvs.len();
+                let off = bin.len();
+                for t4 in pk.tangents.chunks_exact(4) {
+                    bin.push((t4[0] * 127.0).round().clamp(-127.0, 127.0) as i8 as u8);
+                    bin.push((t4[1] * 127.0).round().clamp(-127.0, 127.0) as i8 as u8);
+                    bin.push((t4[2] * 127.0).round().clamp(-127.0, 127.0) as i8 as u8);
+                    bin.push(if t4[3] < 0.0 { (-127i8) as u8 } else { 127u8 });
+                }
+                bvs.push(format!(
+                    r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#,
+                    bin.len() - off
+                ));
+                let acc_tan = accs.len();
+                accs.push(format!(
+                    r#"{{"bufferView":{bv_tan},"componentType":5120,"normalized":true,"count":{vcnt},"type":"VEC4"}}"#
+                ));
+                Some(acc_tan)
+            } else {
+                None
+            };
+
+            let trs = format!(
+                r#","translation":[{:.7},{:.7},{:.7}],"scale":[{:.9},{:.9},{:.9}]"#,
+                center[0], center[1], center[2], scale[0], scale[1], scale[2]
+            );
+            (acc_pos, acc_norm, acc_uv, acc_tan_opt, trs)
+        } else {
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let bv_pos = bvs.len();
+            let off = bin.len();
+            for v in &pk.positions { bin.extend_from_slice(&v.to_le_bytes()); }
+            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+
+            let bv_norm = bvs.len();
+            let off = bin.len();
+            for v in &pk.normals { bin.extend_from_slice(&v.to_le_bytes()); }
+            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+
+            let bv_uv = bvs.len();
+            let off = bin.len();
+            for v in &pk.uvs { bin.extend_from_slice(&v.to_le_bytes()); }
+            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+
+            let acc_tan_opt = if !pk.tangents.is_empty() {
+                let bv_tan = bvs.len();
+                let off = bin.len();
+                for v in &pk.tangents { bin.extend_from_slice(&v.to_le_bytes()); }
+                bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+                let acc_tan = accs.len();
+                accs.push(format!(r#"{{"bufferView":{bv_tan},"componentType":5126,"count":{vcnt},"type":"VEC4"}}"#));
+                Some(acc_tan)
+            } else {
+                None
+            };
+
+            let acc_pos = accs.len();
+            accs.push(format!(
+                r#"{{"bufferView":{bv_pos},"componentType":5126,"count":{vcnt},"type":"VEC3","min":[{:.4},{:.4},{:.4}],"max":[{:.4},{:.4},{:.4}]}}"#,
+                pk.min_p[0], pk.min_p[1], pk.min_p[2], pk.max_p[0], pk.max_p[1], pk.max_p[2]
+            ));
+            let acc_norm = accs.len();
+            accs.push(format!(r#"{{"bufferView":{bv_norm},"componentType":5126,"count":{vcnt},"type":"VEC3"}}"#));
+            let acc_uv = accs.len();
+            accs.push(format!(r#"{{"bufferView":{bv_uv},"componentType":5126,"count":{vcnt},"type":"VEC2"}}"#));
+            (acc_pos, acc_norm, acc_uv, acc_tan_opt, String::new())
+        };
 
         let attrs = if let Some(acc_tan) = acc_tan_opt {
             format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TANGENT":{acc_tan},"TEXCOORD_0":{acc_uv}"#)
@@ -1176,24 +1345,38 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         };
 
         let mut prims_json: Vec<String> = Vec::with_capacity(pk.primitives.len());
+        let use_u16_idx = quantize && vcnt <= 65535;
         for (mat_idx, indices) in &pk.primitives {
+            while bin.len() % 4 != 0 { bin.push(0); }
             let bv_idx = bvs.len();
             let off = bin.len();
-            for i in indices { bin.extend_from_slice(&i.to_le_bytes()); }
+            let comp_type = if use_u16_idx {
+                for &idx in indices {
+                    bin.extend_from_slice(&(idx as u16).to_le_bytes());
+                }
+                5123u32
+            } else {
+                for &idx in indices {
+                    bin.extend_from_slice(&idx.to_le_bytes());
+                }
+                5125u32
+            };
             bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34963}}"#, bin.len() - off));
             let acc_idx = accs.len();
-            accs.push(format!(r#"{{"bufferView":{bv_idx},"componentType":5125,"count":{},"type":"SCALAR"}}"#, indices.len()));
+            accs.push(format!(
+                r#"{{"bufferView":{bv_idx},"componentType":{comp_type},"count":{},"type":"SCALAR"}}"#,
+                indices.len()
+            ));
             prims_json.push(format!(
                 r#"{{"attributes":{{{attrs}}},"indices":{acc_idx},"material":{mat_idx}}}"#
             ));
         }
 
-        let escaped_name = json_escape_str(&pk.name);
         meshes_json.push(format!(
             r#"{{"name":{escaped_name},"primitives":[{}]}}"#,
             prims_json.join(",")
         ));
-        nodes_json.push(format!(r#"{{"mesh":{mi},"name":{escaped_name}}}"#));
+        nodes_json.push(format!(r#"{{"mesh":{mi},"name":{escaped_name}{node_trs}}}"#));
         scene_nodes.push(mi.to_string());
     }
 
@@ -1312,9 +1495,15 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
 
     while bin.len() % 4 != 0 { bin.push(0); }
 
+    let ext_chunk = if quantize {
+        r#""extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],"#
+    } else {
+        ""
+    };
+
     let json = format!(
         concat!(
-            r#"{{"asset":{{"version":"2.0","generator":"hullyeah"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"#,
+            r#"{{"asset":{{"version":"2.0","generator":"hullyeah"}},{}"scene":0,"scenes":[{{"nodes":[{}]}}],"#,
             r#""nodes":[{}],"#,
             r#"{}"#,
             r#""materials":[{}],"#,
@@ -1323,6 +1512,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             r#""bufferViews":[{}],"#,
             r#""accessors":[{}]}}"#
         ),
+        ext_chunk,
         scene_nodes.join(","),
         nodes_json.join(","),
         textures_chunk,
@@ -1766,6 +1956,227 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Package entries into a Pixar/Apple USDZ-compliant uncompressed ZIP (`STORE`, method 0) where
+/// every entry's payload byte offset is strictly aligned to a 64-byte boundary using the `0x1986`
+/// extra-field alignment header.
+fn pack_usdz_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let total_payload: usize = entries.iter().map(|(_, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(total_payload + entries.len() * 256 + 64);
+
+    struct CdEntry<'a> {
+        name: &'a str,
+        crc: u32,
+        size: u32,
+        local_offset: u32,
+    }
+    let mut cd_entries: Vec<CdEntry<'_>> = Vec::with_capacity(entries.len());
+
+    for &(name, data) in entries {
+        let local_offset = out.len();
+        let name_bytes = name.as_bytes();
+        let base = local_offset + 30 + name_bytes.len();
+        let rem = base % 64;
+        let extra_len = if rem == 0 {
+            0usize
+        } else if 64 - rem >= 4 {
+            64 - rem
+        } else {
+            64 - rem + 64
+        };
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+
+        // Local File Header (30 bytes + name + extra)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // signature
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression method: STORE (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes()); // compressed size
+        out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra_len as u16).to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        if extra_len >= 4 {
+            out.extend_from_slice(&0x1986u16.to_le_bytes()); // USDZ 64-byte alignment extra tag
+            out.extend_from_slice(&((extra_len - 4) as u16).to_le_bytes());
+            out.resize(out.len() + (extra_len - 4), 0);
+        }
+        debug_assert_eq!(out.len() % 64, 0, "USDZ payload must be 64-byte aligned");
+        out.extend_from_slice(data);
+
+        cd_entries.push(CdEntry {
+            name,
+            crc,
+            size,
+            local_offset: local_offset as u32,
+        });
+    }
+
+    let cd_start = out.len();
+    for e in &cd_entries {
+        let nb = e.name.as_bytes();
+        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes()); // Central Directory Header
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&e.crc.to_le_bytes());
+        out.extend_from_slice(&e.size.to_le_bytes());
+        out.extend_from_slice(&e.size.to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&e.local_offset.to_le_bytes());
+        out.extend_from_slice(nb);
+    }
+    let cd_size = out.len() - cd_start;
+
+    // End of Central Directory Record (22 bytes)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk num
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&(cd_entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cd_entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+    out.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+/// Export a pure-Rust zero-dependency `.usdz` bundle (64-byte-aligned uncompressed ZIP)
+/// containing `asset.usda` (`UsdPreviewSurface` + `PhysicsMassAPI` + `PhysicsCollisionAPI` hulls)
+/// and embedded baked Normal / ORM / AO / Albedo PNG textures for Apple Quick Look, RealityKit,
+/// VisionOS, and NVIDIA Omniverse / Isaac Sim.
+pub fn export_usdz(asset: &AssetState, meters_per_unit: f64) -> Vec<u8> {
+    let mut usda = export_usda(asset, meters_per_unit);
+    let mut tex_entries: Vec<(&str, &[u8])> = Vec::new();
+
+    if let (Some(ref br), true) = (&asset.bake_report, asset.mesh.has_uvs()) {
+        tex_entries.push(("textures/normal.png", br.normal_png.as_slice()));
+        let has_orm = br.orm_png.is_some();
+        if let Some(ref orm) = br.orm_png {
+            tex_entries.push(("textures/orm.png", orm.as_slice()));
+        } else {
+            tex_entries.push(("textures/ao.png", br.ao_png.as_slice()));
+        }
+        let has_alb = br.albedo_png.is_some();
+        if let Some(ref alb) = br.albedo_png {
+            tex_entries.push(("textures/albedo.png", alb.as_slice()));
+        }
+
+        let primary_mat = asset
+            .mesh
+            .materials
+            .first()
+            .or_else(|| asset.high_mesh.as_deref().and_then(|h| h.materials.first()))
+            .cloned()
+            .unwrap_or_default();
+
+        let mut mat_block = String::new();
+        mat_block.push_str("\n    def Scope \"BakedMaterials\"\n    {\n");
+        mat_block.push_str("        def Material \"BakedPBR\"\n        {\n");
+        mat_block.push_str("            token outputs:surface.connect = </Asset/BakedMaterials/BakedPBR/PBRShader.outputs:surface>\n");
+        mat_block.push_str("            def Shader \"PrimvarReader\"\n            {\n");
+        mat_block.push_str("                uniform token info:id = \"UsdPrimvarReader_float2\"\n");
+        mat_block.push_str("                token inputs:varname = \"st\"\n");
+        mat_block.push_str("                float2 outputs:result\n");
+        mat_block.push_str("            }\n");
+        mat_block.push_str("            def Shader \"NormalTex\"\n            {\n");
+        mat_block.push_str("                uniform token info:id = \"UsdUVTexture\"\n");
+        mat_block.push_str("                asset inputs:file = @textures/normal.png@\n");
+        mat_block.push_str("                float2 inputs:st.connect = </Asset/BakedMaterials/BakedPBR/PrimvarReader.outputs:result>\n");
+        mat_block.push_str("                float4 inputs:scale = (2, 2, 2, 2)\n");
+        mat_block.push_str("                float4 inputs:bias = (-1, -1, -1, -1)\n");
+        mat_block.push_str("                token inputs:sourceColorSpace = \"raw\"\n");
+        mat_block.push_str("                float3 outputs:rgb\n");
+        mat_block.push_str("            }\n");
+        if has_orm {
+            mat_block.push_str("            def Shader \"OrmTex\"\n            {\n");
+            mat_block.push_str("                uniform token info:id = \"UsdUVTexture\"\n");
+            mat_block.push_str("                asset inputs:file = @textures/orm.png@\n");
+            mat_block.push_str("                float2 inputs:st.connect = </Asset/BakedMaterials/BakedPBR/PrimvarReader.outputs:result>\n");
+            mat_block.push_str("                token inputs:sourceColorSpace = \"raw\"\n");
+            mat_block.push_str("                float outputs:r\n");
+            mat_block.push_str("                float outputs:g\n");
+            mat_block.push_str("                float outputs:b\n");
+            mat_block.push_str("            }\n");
+        } else {
+            mat_block.push_str("            def Shader \"AoTex\"\n            {\n");
+            mat_block.push_str("                uniform token info:id = \"UsdUVTexture\"\n");
+            mat_block.push_str("                asset inputs:file = @textures/ao.png@\n");
+            mat_block.push_str("                float2 inputs:st.connect = </Asset/BakedMaterials/BakedPBR/PrimvarReader.outputs:result>\n");
+            mat_block.push_str("                token inputs:sourceColorSpace = \"raw\"\n");
+            mat_block.push_str("                float outputs:r\n");
+            mat_block.push_str("            }\n");
+        }
+        if has_alb {
+            mat_block.push_str("            def Shader \"AlbedoTex\"\n            {\n");
+            mat_block.push_str("                uniform token info:id = \"UsdUVTexture\"\n");
+            mat_block.push_str("                asset inputs:file = @textures/albedo.png@\n");
+            mat_block.push_str("                float2 inputs:st.connect = </Asset/BakedMaterials/BakedPBR/PrimvarReader.outputs:result>\n");
+            mat_block.push_str("                token inputs:sourceColorSpace = \"sRGB\"\n");
+            mat_block.push_str("                float3 outputs:rgb\n");
+            mat_block.push_str("            }\n");
+        }
+        mat_block.push_str("            def Shader \"PBRShader\"\n            {\n");
+        mat_block.push_str("                uniform token info:id = \"UsdPreviewSurface\"\n");
+        if has_alb {
+            mat_block.push_str("                color3f inputs:diffuseColor.connect = </Asset/BakedMaterials/BakedPBR/AlbedoTex.outputs:rgb>\n");
+        } else {
+            let _ = writeln!(
+                mat_block,
+                "                color3f inputs:diffuseColor = ({:.4}, {:.4}, {:.4})",
+                primary_mat.base_color[0], primary_mat.base_color[1], primary_mat.base_color[2]
+            );
+        }
+        mat_block.push_str("                normal3f inputs:normal.connect = </Asset/BakedMaterials/BakedPBR/NormalTex.outputs:rgb>\n");
+        if has_orm {
+            mat_block.push_str("                float inputs:occlusion.connect = </Asset/BakedMaterials/BakedPBR/OrmTex.outputs:r>\n");
+            mat_block.push_str("                float inputs:roughness.connect = </Asset/BakedMaterials/BakedPBR/OrmTex.outputs:g>\n");
+            mat_block.push_str("                float inputs:metallic.connect = </Asset/BakedMaterials/BakedPBR/OrmTex.outputs:b>\n");
+        } else {
+            mat_block.push_str("                float inputs:occlusion.connect = </Asset/BakedMaterials/BakedPBR/AoTex.outputs:r>\n");
+            let _ = writeln!(mat_block, "                float inputs:roughness = {:.4}", primary_mat.roughness);
+            let _ = writeln!(mat_block, "                float inputs:metallic = {:.4}", primary_mat.metallic);
+        }
+        mat_block.push_str("                token outputs:surface\n");
+        mat_block.push_str("            }\n");
+        mat_block.push_str("        }\n");
+        mat_block.push_str("    }\n");
+        mat_block.push_str("    rel material:binding = </Asset/BakedMaterials/BakedPBR>\n");
+
+        if let Some(pos) = usda.rfind('}') {
+            usda.insert_str(pos, &mat_block);
+        }
+    }
+
+    let usda_bytes = usda.as_bytes();
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(1 + tex_entries.len());
+    entries.push(("asset.usda", usda_bytes));
+    entries.extend(tex_entries);
+    pack_usdz_zip(&entries)
 }
 
 /// Export pure-Rust Godot 4 `.tscn` (`StaticBody3D` + `ConvexPolygonShape3D` collision hulls, Y-up meters).

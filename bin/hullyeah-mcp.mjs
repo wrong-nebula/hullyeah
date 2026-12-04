@@ -8,7 +8,7 @@ const TOOLS = {
     {
       name: "eval",
       description:
-        "Run Hullyeah-Pipe v0.3 conditioning (Z-up m; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate). Pipe(|): weld(eps,preserve_parts), repair_non_manifold, keep_largest(n,preserve_parts), prune_small(min_ratio), fix_normals, fill_holes(max_edges), rotate(x,y,z), reorient(up), align_principal(up,mode), flatten_base(tol,depth), simplify_planar(angle,tol), normalize(height,center,ground), remesh(tris,iters), subdivide(levels,compensate,crease), local_remesh(select,rings,density), voxel_remesh(res,smooth,project), decimate(tris), quadrify(angle,preserve_uvs), fair(iters,tau,restore,crease), stabilize(strength,margin), audit(gap_tol,crease), lod(0.5,0.25), uv_pack(angle,margin), bake_maps(res,samples,ao), decompose(max_hulls,concavity,max_verts,per_part), physics(density,mass). Asserts: watertight, grounded, stable, self_intersections, within_intersections, contact_islands, floating_parts, panel_rms_deg, sym_err, tip_angle_deg, components, parts, tris, val_irr, sl_1k, zf_pct, quad_ratio, quad_ang_out, ic, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.",
+        "Run Hullyeah-Pipe v0.4 (Z-up m; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate). Pipe(|): weld(eps,preserve_parts), repair_non_manifold, keep_largest(n,preserve_parts), prune_small(min_ratio), fix_normals, fill_holes(max_edges), rotate(x,y,z), reorient(up), align_principal(up,mode), flatten_base(tol,depth), simplify_planar(angle,tol), normalize(height,center,ground), remesh(tris,iters), subdivide(levels,compensate,crease), local_remesh(select,rings,density), voxel_remesh(res,smooth,project), decimate(tris), quadrify(angle,preserve_uvs,retopo), fair(iters,tau,restore,crease), stabilize(strength,margin), audit(gap_tol,crease), lod(0.5,0.25), uv_pack(angle,margin), bake_maps(res,samples,ao,gpu), decompose(max_hulls,concavity,max_verts,per_part), physics(density,mass). Asserts: watertight, grounded, stable, self_intersections, within_intersections, contact_islands, floating_parts, panel_rms_deg, sym_err, tip_angle_deg, components, parts, tris, val_irr, sl_1k, zf_pct, quad_ratio, quad_ang_out, ic, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.",
       inputSchema: {
         type: "object",
         properties: {
@@ -40,12 +40,13 @@ const TOOLS = {
     {
       name: "export",
       description:
-        "Export .glb (multi-part+PBR/ORM+LODs+UCX_*), .obj, .stl, .usda, .tscn, .xml (MJCF), .urdf, .svg, studio/zebra .png, or normal/ao/orm/albedo PNG.",
+        "Export .glb (+quantize), .usdz, .usda, .obj, .stl, .tscn, .xml (MJCF), .urdf, .svg, studio/zebra/normal/ao/orm/albedo .png.",
       inputSchema: {
         type: "object",
         properties: {
           path: { type: "string" },
           include_hulls: { type: "boolean", default: true },
+          quantize: { type: "boolean", default: false },
           map: { type: "string", enum: ["studio", "zebra", "normal", "ao", "orm", "albedo"] },
         },
         required: ["path"],
@@ -90,6 +91,7 @@ rl.on("line", (line) => {
       } else if (name === "export") {
         const lower = String(a.path || "").toLowerCase();
         let fmt = lower.split(".").pop();
+        if (fmt === "glb" && a.quantize) fmt = "glb_q";
         if (fmt === "png") {
           if (a.map === "zebra" || lower.endsWith("_zebra.png") || lower.endsWith("zebra.png")) fmt = "zebra_png";
           else if (a.map === "normal" || lower.endsWith("_normal.png") || lower.endsWith("normal.png")) fmt = "normal_png";

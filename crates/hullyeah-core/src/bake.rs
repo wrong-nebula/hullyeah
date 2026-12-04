@@ -152,6 +152,11 @@ impl SdfGrid {
         }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_parts(&self) -> (usize, usize, usize, [f32; 3], f32, f32, &[f32]) {
+        (self.nx, self.ny, self.nz, self.min_f, self.voxel_f, self.inv_voxel_f, &self.data)
+    }
+
     /// Fast `f32`-native trilinear SDF lookup (single hoisted slice check for all 8 corners).
     #[inline]
     pub fn sample_f32(&self, px: f32, py: f32, pz: f32) -> f32 {
@@ -301,7 +306,7 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
 
 /// Bakes a glTF 2.0 tangent-space Normal Map and Ambient Occlusion Map from `high` onto UV-mapped `low`.
 pub fn bake_pbr_maps(low: &Mesh, high: &Mesh, resolution: u32, samples: usize) -> Result<BakeReport, String> {
-    bake_pbr_maps_with_mode(low, high, resolution, samples, AoMode::FastSdf)
+    bake_pbr_maps_with_options(low, high, resolution, samples, AoMode::FastSdf, false)
 }
 
 pub fn bake_pbr_maps_with_mode(
@@ -311,10 +316,23 @@ pub fn bake_pbr_maps_with_mode(
     samples: usize,
     ao_mode: AoMode,
 ) -> Result<BakeReport, String> {
+    bake_pbr_maps_with_options(low, high, resolution, samples, ao_mode, false)
+}
+
+pub fn bake_pbr_maps_with_options(
+    low: &Mesh,
+    high: &Mesh,
+    resolution: u32,
+    samples: usize,
+    ao_mode: AoMode,
+    use_gpu: bool,
+) -> Result<BakeReport, String> {
     if !low.has_uvs() {
         return Err("bake_maps requires UVs on the mesh (run `| uv_pack()` first)".into());
     }
-    let res = resolution.clamp(64, 1024);
+    let gpu_active = use_gpu && crate::gpu::gpu_available();
+    let max_res = if gpu_active { 4096 } else { 1024 };
+    let res = resolution.clamp(64, max_res);
     let samples = samples.clamp(4, 64);
     let w = res as usize;
     let h = res as usize;
@@ -475,7 +493,7 @@ pub fn bake_pbr_maps_with_mode(
                       l_orm: &mut [u8],
                       mut l_alb: Option<&mut [u8]>,
                       l_mask: &mut [bool]|
-     -> (usize, f64, f64) {
+     -> (usize, f64, f64, Vec<(usize, crate::gpu::GpuTexel)>) {
         for p in l_norm.chunks_exact_mut(3) {
             p[0] = 128;
             p[1] = 128;
@@ -497,6 +515,11 @@ pub fn bake_pbr_maps_with_mode(
         let mut l_baked = 0usize;
         let mut l_ao_sum = 0.0_f64;
         let mut l_nrm_sum = 0.0_f64;
+        let mut l_gpu_texels: Vec<(usize, crate::gpu::GpuTexel)> = if gpu_active {
+            Vec::with_capacity((ye - ys) * w / 2)
+        } else {
+            Vec::new()
+        };
 
         let b0 = ys / BAND_H;
         let b1 = (ye - 1) / BAND_H;
@@ -568,7 +591,19 @@ pub fn bake_pbr_maps_with_mode(
                                 alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
                             }
 
-                            let ao = if let Some(ref sdf) = sdf_opt {
+                            let ao = if gpu_active {
+                                let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f32
+                                    * (std::f32::consts::TAU / 65536.0);
+                                l_gpu_texels.push((
+                                    py * w + px,
+                                    crate::gpu::GpuTexel {
+                                        pos: [p_hi.x as f32, p_hi.y as f32, p_hi.z as f32, ao_radius_f],
+                                        n_hi: [n_hi.x as f32, n_hi.y as f32, n_hi.z as f32, ray_eps as f32],
+                                        n_low: [n_low.x as f32, n_low.y as f32, n_low.z as f32, spin],
+                                    },
+                                ));
+                                1.0
+                            } else if let Some(ref sdf) = sdf_opt {
                                 eval_sdf_ao_fast(sdf, bb_min_f, bb_inv_sz_f, p_hi, n_hi, n_low, ao_radius_f)
                             } else {
                                 let ao_orig = p_hi + n_hi * ray_eps;
@@ -615,7 +650,9 @@ pub fn bake_pbr_maps_with_mode(
                             if !l_mask[idx] {
                                 l_mask[idx] = true;
                                 l_baked += 1;
-                                l_ao_sum += ao;
+                                if !gpu_active {
+                                    l_ao_sum += ao;
+                                }
                                 l_nrm_sum += nz.clamp(-1.0, 1.0).acos().to_degrees();
                             }
                         }
@@ -625,15 +662,16 @@ pub fn bake_pbr_maps_with_mode(
                 }
             }
         }
-        (l_baked, l_ao_sum, l_nrm_sum)
+        (l_baked, l_ao_sum, l_nrm_sum, l_gpu_texels)
     };
 
-    let (baked_texels, ao_sum, normal_delta_deg_sum) = {
+    let (baked_texels, mut ao_sum, normal_delta_deg_sum, gpu_batches) = {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let workers = crate::parallel::worker_count().min((h + 15) / 16).max(1);
             if workers <= 1 {
-                bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask)
+                let (b, a, n, gt) = bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask);
+                (b, a, n, vec![gt])
             } else {
                 let rows_per = (h + workers - 1) / workers;
                 std::thread::scope(|s| {
@@ -671,21 +709,77 @@ pub fn bake_pbr_maps_with_mode(
                     let mut tb = 0usize;
                     let mut ta = 0.0f64;
                     let mut tn = 0.0f64;
+                    let mut gbs = Vec::with_capacity(handles.len());
                     for hnd in handles {
-                        let (b, a, n) = hnd.join().unwrap();
+                        let (b, a, n, gt) = hnd.join().unwrap();
                         tb += b;
                         ta += a;
                         tn += n;
+                        gbs.push(gt);
                     }
-                    (tb, ta, tn)
+                    (tb, ta, tn, gbs)
                 })
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask)
+            let (b, a, n, gt) = bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask);
+            (b, a, n, vec![gt])
         }
     };
+
+    // Single-dispatch Apple Metal GPU AO evaluation across all baked texels (Unified Memory)
+    if gpu_active {
+        let total_gt: usize = gpu_batches.iter().map(|v| v.len()).sum();
+        if total_gt > 0 {
+            let mut pix_indices = Vec::with_capacity(total_gt);
+            let mut texels = Vec::with_capacity(total_gt);
+            for batch in gpu_batches {
+                for (pidx, gt) in batch {
+                    pix_indices.push(pidx);
+                    texels.push(gt);
+                }
+            }
+            let ao_vals = if let Some(ref sdf) = sdf_opt {
+                crate::gpu::bake_fast_sdf_ao_gpu(sdf, &bb, ao_radius_f, &texels)
+            } else {
+                crate::gpu::bake_raytrace_ao_gpu(&bvh, &hemi_dirs, ray_eps as f32, ao_radius_f, &texels)
+            };
+            let ao_vec = match ao_vals {
+                Ok(v) => v,
+                Err(_) => {
+                    // Graceful CPU SIMD fallback if GPU kernel declined (e.g. overflow BVH leaf)
+                    texels
+                        .iter()
+                        .map(|gt| {
+                            let p = Vec3::new(gt.pos[0] as f64, gt.pos[1] as f64, gt.pos[2] as f64);
+                            let nh = Vec3::new(gt.n_hi[0] as f64, gt.n_hi[1] as f64, gt.n_hi[2] as f64);
+                            let nl = Vec3::new(gt.n_low[0] as f64, gt.n_low[1] as f64, gt.n_low[2] as f64);
+                            if let Some(ref sdf) = sdf_opt {
+                                eval_sdf_ao_fast(sdf, bb_min_f, bb_inv_sz_f, p, nh, nl, ao_radius_f) as f32
+                            } else {
+                                1.0f32
+                            }
+                        })
+                        .collect()
+                }
+            };
+            let mut seen = vec![false; total_px];
+            for (k, &pidx) in pix_indices.iter().enumerate() {
+                let ao = ao_vec[k].clamp(0.0, 1.0);
+                let ao_u8 = (ao * 255.0).round() as u8;
+                let o3 = pidx * 3;
+                ao_rgb[o3] = ao_u8;
+                ao_rgb[o3 + 1] = ao_u8;
+                ao_rgb[o3 + 2] = ao_u8;
+                orm_rgb[o3] = ao_u8;
+                if !seen[pidx] {
+                    seen[pidx] = true;
+                    ao_sum += ao as f64;
+                }
+            }
+        }
+    }
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
     dilate_gutter(
