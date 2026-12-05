@@ -1,9 +1,9 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 1.0 MB native (903 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring 4-wide SIMD BVH4 + SoA leaf packets (NEON + AVX2/SSE2), opt-in zero-crate Apple Metal GPU baking (`--features gpu`, up to `4096²`), multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 64-byte-aligned `.usdz` + `KHR_mesh_quantization` `.glb` (`2.07×` smaller), field-aligned 4-RoSy quad retopology (`all_quads=true`), multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
+**A 2.0 MB native (903 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring 4-wide SIMD BVH4 + SoA leaf packets (NEON + AVX2/SSE2), opt-in zero-crate Apple Metal GPU baking (`--features gpu`, up to `4096²`), multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 64-byte-aligned `.usdz` + `KHR_mesh_quantization` `.glb` (`2.07×` smaller), field-aligned 4-RoSy quad retopology (`all_quads=true`), multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Hullyeah — 1.0 MB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
+  <img src="assets/readme_hero.png" alt="Hullyeah — 2.0 MB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
 </p>
 
 Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
@@ -20,7 +20,7 @@ Available engines include [Forma](https://github.com/wrong-nebula/forma) for geo
 
 | Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.4 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **1.0 MB** CLI/MCP · **903 KB** WASM (`+17 KB` for `--features gpu` Metal) | **~950× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **2.0 MB** CLI/MCP · **903 KB** WASM (`+17 KB` for `--features gpu` Metal) | **~480× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports — even with `--features gpu` Metal) | Pure Rust |
 | **Cold Single-Mesh CLI Run** | **2,008.7 ms** (`Blender`) · **1,550 ms** (`trimesh`+`xatlas`) | **15.2 ms** (`statue`, *full QEM + UV + hulls + GLB*) | **`132×` vs Blender · `~100×` vs Python** |
 | **Multi-Core `hullyeah batch` (200 `.glb`s)** | **2,008.7 ms/mesh** (`Blender`) · **1,616.6 ms/mesh** (`Python`) | **2.71 ms/mesh** (`541.8 ms` med / `500.1 ms` best = **`369–400 meshes/s`**) | **`741×` vs Blender · `596×` vs Python** |
@@ -183,7 +183,7 @@ const zebraBytes  = await exportAsset(pipeline, "zebra_png");  // 4-view Class-A
 
 ```bash
 cargo test
-cargo build --release                      # 1.0 MB zero-dep native CLI & MCP
+cargo build --release                      # 2.0 MB zero-dep native CLI & MCP (opt-level 3)
 cargo build --release --features gpu       # +17 KB zero-crate Apple Metal GPU backend (macOS)
 npm run build:wasm
 npm test
