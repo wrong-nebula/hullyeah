@@ -218,6 +218,58 @@ pub fn parse_stl(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     Ok(mesh)
 }
 
+// The final interleaved element only needs its payload, not a full stride of trailing bytes.
+fn available_elements(bytes: usize, element: usize, stride: usize) -> usize {
+    if bytes < element { 0 } else { 1 + (bytes - element) / stride }
+}
+
+fn decode_glb_color(row: &[u8], width: usize) -> Result<[f32; 4], String> {
+    let mut color = [1.0; 4];
+    for (channel, bytes) in color.iter_mut().zip(row.chunks_exact(width)) {
+        *channel = match width {
+            1 => bytes[0] as f32 / 255.0,
+            2 => u16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 65535.0,
+            _ => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        };
+        if !(0.0..=1.0).contains(channel) {
+            return Err("COLOR_0 contains a value outside [0,1]".into());
+        }
+    }
+    Ok(color)
+}
+
+// A COLOR_0 accessor is a linear RGB(A) multiplier. RGB implies opaque alpha.
+fn read_glb_colors(acc: &JVal, views: &[JVal], bin: &[u8], vertices: usize) -> Result<Vec<[f32; 4]>, String> {
+    let channels = match acc.get("type").and_then(JVal::as_str) {
+        Some("VEC3") => 3,
+        Some("VEC4") => 4,
+        _ => return Err("COLOR_0 must be VEC3 or VEC4".into()),
+    };
+    let normalized = matches!(acc.get("normalized"), Some(JVal::Bool(true)));
+    let width = match (acc.get("componentType").and_then(JVal::as_usize), normalized) {
+        (Some(5126), false) => 4,
+        (Some(5123), true) => 2,
+        (Some(5121), true) => 1,
+        _ => return Err("COLOR_0 needs floats or normalized unsigned bytes/shorts".into()),
+    };
+    if acc.get("count").and_then(JVal::as_usize) != Some(vertices) || acc.get("sparse").is_some() {
+        return Err("COLOR_0 needs a dense accessor with one color per position".into());
+    }
+    let view = acc.get("bufferView").and_then(JVal::as_usize).and_then(|i| views.get(i))
+        .ok_or("COLOR_0 missing bufferView")?;
+    let view_start = view.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0);
+    let size = view.get("byteLength").and_then(JVal::as_usize).ok_or("COLOR_0 missing byteLength")?;
+    let offset = acc.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0);
+    let elem = channels * width;
+    let stride = view.get("byteStride").and_then(JVal::as_usize).unwrap_or(elem);
+    let data = bin.get(view_start..).and_then(|b| b.get(..size)).and_then(|b| b.get(offset..))
+        .ok_or("COLOR_0 outside bufferView")?;
+    if stride < elem || available_elements(data.len(), elem, stride) < vertices {
+        return Err("COLOR_0 outside bufferView or invalid stride".into());
+    }
+    data.chunks(stride).take(vertices).map(|row| decode_glb_color(&row[..elem], width)).collect()
+}
+
 /// Pure-Rust zero-dependency binary glTF 2.0 (`.glb`) mesh reader!
 /// Traverses scene-graph `nodes` (composing `matrix` / `translation`/`rotation`/`scale`, handling
 /// mirrored negative-determinant winding flips), supports TRIANGLES/STRIP/FAN modes, preserves
@@ -275,7 +327,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         if start >= bin.len() {
             return Err("accessor start past end of BIN chunk".into());
         }
-        let max_count = (bin.len() - start) / stride;
+        let max_count = available_elements(bin.len() - start, elem_sz, stride);
         let actual = count.min(max_count);
         let mut out = Vec::with_capacity(actual);
         let decode_c = |ko: usize| -> f64 {
@@ -327,7 +379,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(elem_sz).max(elem_sz);
         let start = bv_off.checked_add(acc_off).ok_or("uv offset overflow")?;
         if start >= bin.len() { return Ok(Vec::new()); }
-        let actual = count.min((bin.len() - start) / stride);
+        let actual = count.min(available_elements(bin.len() - start, elem_sz, stride));
         let mut out = Vec::with_capacity(actual);
         for i in 0..actual {
             let o = start + i * stride;
@@ -349,41 +401,6 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 if u.is_finite() { u } else { 0.0 },
                 if v.is_finite() { 1.0 - v } else { 0.0 },
             ));
-        }
-        Ok(out)
-    };
-
-    let read_accessor_colors = |acc_idx: usize| -> Result<Vec<[f32; 4]>, String> {
-        let acc = accessors.get(acc_idx).ok_or("color accessor out of bounds")?;
-        let bv_idx = acc.get("bufferView").and_then(|v| v.as_usize()).ok_or("color accessor missing bufferView")?;
-        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
-        let comp = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5126);
-        let ty = acc.get("type").and_then(|v| v.as_str()).unwrap_or("VEC3");
-        let comps = if ty == "VEC4" { 4usize } else { 3usize };
-        let bpc = match comp { 5126 => 4usize, 5123 => 2, 5121 => 1, _ => return Ok(Vec::new()) };
-        let elem_sz = comps * bpc;
-        let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-        let bv = buffer_views.get(bv_idx).ok_or("bufferView out of bounds")?;
-        let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(elem_sz).max(elem_sz);
-        let start = bv_off.checked_add(acc_off).ok_or("color offset overflow")?;
-        if start >= bin.len() { return Ok(Vec::new()); }
-        let actual = count.min((bin.len() - start) / stride);
-        let mut out = Vec::with_capacity(actual);
-        for i in 0..actual {
-            let o = start + i * stride;
-            if o + elem_sz > bin.len() { break; }
-            let mut c = [1.0f32; 4];
-            for k in 0..comps {
-                let ko = o + k * bpc;
-                c[k] = match comp {
-                    5126 => f32::from_le_bytes([bin[ko], bin[ko + 1], bin[ko + 2], bin[ko + 3]]),
-                    5123 => u16::from_le_bytes([bin[ko], bin[ko + 1]]) as f32 / 65535.0,
-                    5121 => bin[ko] as f32 / 255.0,
-                    _ => 1.0,
-                };
-            }
-            out.push(c);
         }
         Ok(out)
     };
@@ -545,7 +562,6 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
 
     let mut mesh = Mesh::new(name);
     let mut all_have_uv = true;
-    let mut all_have_color = true;
 
     // Decode all PBR materials from glTF `materials[]` (preserving baseColorFactor, metallic,
     // roughness, emissive, names, and per-material embedded PNG baseColorTextures).
@@ -605,13 +621,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                         a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
                     ]
                 })
-                .unwrap_or_else(|| {
-                    if albedo_tex.is_some() {
-                        [1.0, 1.0, 1.0, 1.0]
-                    } else {
-                        [0.74, 0.78, 0.84, 1.0]
-                    }
-                });
+                .unwrap_or([1.0; 4]);
             let metallic = pbr
                 .and_then(|p| p.get("metallicFactor"))
                 .and_then(|v| v.as_f64())
@@ -674,7 +684,9 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                         slot
                     } else {
                         let slot = parsed_mats.len() as u16;
-                        parsed_mats.push(PbrMaterial::default());
+                        parsed_mats.push(PbrMaterial {
+                            base_color: [1.0; 4], metallic: 1.0, roughness: 1.0, ..Default::default()
+                        });
                         fallback_mat_slot = Some(slot);
                         slot
                     }
@@ -694,27 +706,21 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 all_have_uv = false;
             }
 
-            let prim_cols = attrs
-                .get("COLOR_0")
-                .and_then(|v| v.as_usize())
-                .and_then(|i| read_accessor_colors(i).ok())
-                .filter(|c| c.len() == v_count);
-            if prim_cols.is_none() {
-                all_have_color = false;
-            }
-
             let base = mesh.verts.len();
+            if let Some(color_attr) = attrs.get("COLOR_0") {
+                let acc = color_attr.as_usize().and_then(|i| accessors.get(i)).ok_or("invalid COLOR_0 accessor")?;
+                let colors = read_glb_colors(acc, buffer_views, bin, v_count)?;
+                // Earlier primitives may have used only a material factor.
+                mesh.colors.resize(base, [1.0; 4]);
+                mesh.colors.extend(colors);
+            } else if !mesh.colors.is_empty() {
+                mesh.colors.resize(base + v_count, [1.0; 4]);
+            }
             for p_local in &raw_verts {
                 let p_w = world.transform_point(*p_local);
                 // glTF Y-up -> HullYeah Z-up: (x, -z, y)
                 mesh.verts.push(Vec3::new(p_w.x, -p_w.z, p_w.y));
             }
-            if let Some(ref cols) = prim_cols {
-                mesh.colors.extend_from_slice(cols);
-            } else if !mesh.colors.is_empty() {
-                mesh.colors.extend(std::iter::repeat([1.0f32; 4]).take(v_count));
-            }
-
             let raw_idxs: Vec<usize> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_usize()) {
                 read_accessor_indices(idx_acc)?
             } else {
@@ -774,11 +780,8 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     if !all_have_uv {
         mesh.uvs.clear();
     }
-    if !all_have_color || mesh.colors.len() != mesh.verts.len() {
-        mesh.colors.clear();
-    }
 
-    if any_prim_mat {
+    if any_prim_mat || mesh.has_colors() {
         // Populate legacy `mesh.albedo_tex` from the first material that carries a decoded PNG
         mesh.albedo_tex = parsed_mats.iter().find_map(|m| m.albedo_tex.clone());
         mesh.materials = parsed_mats;
@@ -945,6 +948,32 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
     export_glb_with_options(asset, include_hulls, false)
 }
 
+fn write_glb_colors(colors: &[[f32; 4]], quantize: bool, baked_rgb: bool, bin: &mut Vec<u8>,
+                    views: &mut Vec<String>, accessors: &mut Vec<String>) -> Option<usize> {
+    // The baked albedo already contains vertex RGB. The RGB bake does not contain alpha.
+    if colors.is_empty() || (baked_rgb && colors.iter().all(|c| c[3] == 1.0)) {
+        return None;
+    }
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let off = bin.len();
+    for &rgba in colors {
+        let value = if baked_rgb { [1.0, 1.0, 1.0, rgba[3]] } else { rgba };
+        for channel in value {
+            if quantize {
+                bin.push((channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            } else {
+                bin.extend_from_slice(&channel.to_le_bytes());
+            }
+        }
+    }
+    let view = views.len();
+    views.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+    let index = accessors.len();
+    let storage = if quantize { r#""componentType":5121,"normalized":true"# } else { r#""componentType":5126"# };
+    accessors.push(format!(r#"{{"bufferView":{view},{storage},"count":{},"type":"VEC4"}}"#, colors.len()));
+    Some(index)
+}
+
 /// Export compact binary glTF 2.0 `.glb` using `KHR_mesh_quantization` (`i16` positions +
 /// node TRS dequantization, `i8` normalized normals/tangents, `u16` normalized UVs & indices)
 /// for ~2.3x-3.5x smaller geometry buffers with zero decoder dependencies.
@@ -961,6 +990,7 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         normals: Vec<f32>,
         tangents: Vec<f32>,
         uvs: Vec<f32>,
+        colors: Vec<[f32; 4]>,
         /// `(gltf_material_idx, triangle_indices)` sharing the same vertex buffer.
         primitives: Vec<(usize, Vec<u32>)>,
         min_p: [f32; 3],
@@ -968,6 +998,7 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
     }
 
     let is_baked = asset.bake_report.is_some() && asset.mesh.has_uvs();
+    let baked_rgb = is_baked && asset.bake_report.as_ref().is_some_and(|b| b.albedo_png.is_some());
     let multi_mat_source = asset.high_mesh.as_deref().map_or(false, |h| h.used_material_count() > 1)
         || asset.mesh.used_material_count() > 1;
 
@@ -1001,12 +1032,14 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
                         tris: &[[usize; 3]],
                         tri_uvs: Option<&[[Vec2; 3]]>,
                         tri_mats: Option<&[u16]>,
+                        vertex_colors: Option<&[[f32; 4]]>,
                         fixed_mat: usize|
      -> MeshPack {
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut tangents = Vec::new();
         let mut uvs = Vec::new();
+        let mut colors = Vec::new();
         let mut buckets: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         let mut min_p = [f32::INFINITY; 3];
         let mut max_p = [f32::NEG_INFINITY; 3];
@@ -1054,6 +1087,9 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
                         tangents.extend_from_slice(&[ty[0], ty[1], ty[2], w as f32]);
                         uvs.push(uv.x as f32);
                         uvs.push((1.0 - uv.y) as f32);
+                        if let Some(source) = vertex_colors {
+                            colors.push(source[vi]);
+                        }
                         id
                     });
                     bucket.push(idx);
@@ -1061,6 +1097,9 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             }
         } else {
             // Pure indexed shared vertices (watertight & strictly convex in trimesh / PhysX / Godot!)
+            if let Some(source) = vertex_colors {
+                colors.extend_from_slice(source);
+            }
             for (vi, &v) in verts.iter().enumerate() {
                 let p = to_yup(v);
                 let n = to_yup(v_norms[vi]);
@@ -1094,72 +1133,35 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         } else {
             buckets.into_iter().collect()
         };
-        MeshPack { name, positions, normals, tangents, uvs, primitives, min_p, max_p }
+        MeshPack { name, positions, normals, tangents, uvs, colors, primitives, min_p, max_p }
     };
 
     let mut packs = Vec::new();
-    let part_ids = asset.mesh.used_part_ids();
-    if part_ids.len() > 1 {
-        // Multi-part assembly: export one named glTF visual node per preserved sub-part!
-        for &pid in &part_ids {
-            let sub = asset.mesh.extract_part_mesh(pid);
-            let sub_uv = if sub.has_uvs() { Some(sub.uvs.as_slice()) } else { None };
-            let sub_mat = if !is_baked && !unbaked_mats.is_empty() && sub.has_materials() {
-                Some(sub.tri_mat.as_slice())
-            } else {
-                None
-            };
-            packs.push(pack_indexed(sub.name, &sub.verts, &sub.tris, sub_uv, sub_mat, 0));
-        }
-    } else {
-        let uv_opt = if asset.mesh.has_uvs() { Some(asset.mesh.uvs.as_slice()) } else { None };
-        let mat_slice = if !is_baked && !unbaked_mats.is_empty() { Some(asset.mesh.tri_mat.as_slice()) } else { None };
-        packs.push(pack_indexed(asset.mesh.name.clone(), &asset.mesh.verts, &asset.mesh.tris, uv_opt, mat_slice, 0));
-    }
-
-    // Export generated QEM LOD chain (`<name>_LOD1`, `<part>_LOD1`, ...)
-    for (lod_name, lod_m) in asset.lods.iter() {
-        let lod_parts = lod_m.used_part_ids();
-        if lod_parts.len() > 1 {
-            for &pid in &lod_parts {
-                let sub = lod_m.extract_part_mesh(pid);
-                let sub_uv = if sub.has_uvs() { Some(sub.uvs.as_slice()) } else { None };
-                let sub_mat = if !is_baked && !unbaked_mats.is_empty() && sub.has_materials() {
-                    Some(sub.tri_mat.as_slice())
-                } else {
-                    None
-                };
-                packs.push(pack_indexed(
-                    format!("{}_{lod_name}", sub.name),
-                    &sub.verts,
-                    &sub.tris,
-                    sub_uv,
-                    sub_mat,
-                    0,
-                ));
+    let mut pack_visual = |name: String, mesh: &Mesh| {
+        let uvs = mesh.has_uvs().then_some(mesh.uvs.as_slice());
+        let mats = (!is_baked && mesh.has_materials()).then_some(mesh.tri_mat.as_slice());
+        let colors = mesh.has_colors().then_some(mesh.colors.as_slice());
+        packs.push(pack_indexed(name, &mesh.verts, &mesh.tris, uvs, mats, colors, 0));
+    };
+    for (suffix, mesh) in std::iter::once(("", &asset.mesh))
+        .chain(asset.lods.iter().map(|(name, mesh)| (name.as_str(), mesh)))
+    {
+        let level_name = |name: &str| if suffix.is_empty() { name.to_owned() } else { format!("{name}_{suffix}") };
+        let parts = mesh.used_part_ids();
+        if parts.len() > 1 {
+            for pid in parts {
+                let part = mesh.extract_part_mesh(pid);
+                pack_visual(level_name(&part.name), &part);
             }
         } else {
-            let lod_uv = if lod_m.has_uvs() { Some(lod_m.uvs.as_slice()) } else { None };
-            let lod_mat = if !is_baked && !unbaked_mats.is_empty() && lod_m.has_materials() {
-                Some(lod_m.tri_mat.as_slice())
-            } else {
-                None
-            };
-            packs.push(pack_indexed(
-                format!("{}_{lod_name}", asset.mesh.name),
-                &lod_m.verts,
-                &lod_m.tris,
-                lod_uv,
-                lod_mat,
-                0,
-            ));
+            pack_visual(level_name(&asset.mesh.name), mesh);
         }
     }
 
     if include_hulls {
         if let Some(ref hr) = asset.hull_report {
             for h in &hr.hulls {
-                packs.push(pack_indexed(h.name.clone(), &h.verts, &h.tris, None, None, hull_mat_idx));
+                packs.push(pack_indexed(h.name.clone(), &h.verts, &h.tris, None, None, None, hull_mat_idx));
             }
         }
     }
@@ -1338,11 +1340,15 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             (acc_pos, acc_norm, acc_uv, acc_tan_opt, String::new())
         };
 
-        let attrs = if let Some(acc_tan) = acc_tan_opt {
+        let mut attrs = if let Some(acc_tan) = acc_tan_opt {
             format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TANGENT":{acc_tan},"TEXCOORD_0":{acc_uv}"#)
         } else {
             format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TEXCOORD_0":{acc_uv}"#)
         };
+
+        if let Some(acc) = write_glb_colors(&pk.colors, quantize, baked_rgb, &mut bin, &mut bvs, &mut accs) {
+            write!(attrs, r#","COLOR_0":{acc}"#).unwrap();
+        }
 
         let mut prims_json: Vec<String> = Vec::with_capacity(pk.primitives.len());
         let use_u16_idx = quantize && vcnt <= 65535;
@@ -1478,11 +1484,14 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             let mname = json_escape_str(&m.name);
             let em = fmt_emissive(m.emissive);
             materials_json.push(format!(
-                r#"{{"name":{mname},"pbrMetallicRoughness":{{"baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}{em}}}"#,
+                r#"{{"name":{mname},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}{em}}}"#,
                 m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3],
                 m.metallic, m.roughness
             ));
         }
+    } else if asset.mesh.has_colors() {
+        // glTF's implicit white base lets a material-less painted mesh supply its own color.
+        materials_json.push(r#"{"name":"asset_pbr","pbrMetallicRoughness":{"metallicFactor":0.1,"roughnessFactor":0.6}}"#.to_string());
     } else {
         materials_json.push(
             r#"{"name":"asset_pbr","pbrMetallicRoughness":{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6}}"#.to_string()

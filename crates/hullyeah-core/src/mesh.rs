@@ -88,7 +88,7 @@ pub struct Mesh {
     pub tris: Vec<[usize; 3]>,
     /// Optional per-triangle corner UVs `[u0, u1, u2]` in `[0, 1]^2` (OBJ bottom-up V).
     pub uvs: Vec<[Vec2; 3]>,
-    /// Optional per-vertex linear/sRGB RGBA colors (from glTF `COLOR_0`).
+    /// Optional per-vertex linear RGBA multipliers (glTF `COLOR_0`).
     pub colors: Vec<[f32; 4]>,
     /// Optional embedded baseColor/albedo texture loaded from `.glb` (legacy single-material slot).
     pub albedo_tex: Option<Arc<Texture2D>>,
