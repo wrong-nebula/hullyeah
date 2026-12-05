@@ -4,6 +4,8 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { evalPipe, exportAsset, getHullyeah } from "../lib/index.mjs";
 
+import { checkSceneBakes } from "./glb_scenes.mjs";
+
 const script = `
 statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip=0.2, scale=100)
   | weld(eps=1e-4)
@@ -42,6 +44,8 @@ assert.ok(res.text.includes("bake:"));
 const glbBytes = await exportAsset(script, "glb");
 assert.equal(new TextDecoder().decode(glbBytes.slice(0, 4)), "glTF");
 assert.ok(new TextDecoder().decode(glbBytes).includes("_LOD1"), "WASM GLB must include LOD1");
+
+checkSceneBakes(engine, glbBytes);
 
 const glbQBytes = await exportAsset(script, "glb_q");
 assert.equal(new TextDecoder().decode(glbQBytes.slice(0, 4)), "glTF");

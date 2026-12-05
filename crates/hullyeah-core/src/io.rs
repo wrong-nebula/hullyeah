@@ -224,6 +224,19 @@ pub fn parse_stl(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
 /// `TEXCOORD_0`, `COLOR_0`, and decodes embedded PNG `baseColorTexture` for albedo re-baking!
 /// Converts glTF Y-up `(x, y, z)` to HullYeah Z-up `(x, -z, y)`.
 pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> {
+    let (root, bin) = glb_chunks(bytes)?;
+    let scenes = root.get("scenes").and_then(JVal::as_arr);
+    let idx = scenes::default_scene(&root, scenes.map_or(0, |s| s.len()))?.unwrap_or(0);
+    let scene = scenes.and_then(|list| list.get(idx));
+    let mesh = parse_scene_mesh(&root, bin, name.into(), scene, &mut BTreeMap::new())?;
+    if mesh.tris.is_empty() { return Err("GLB contained no mesh triangles".into()); }
+    Ok(mesh)
+}
+
+mod scenes;
+pub use scenes::{parse_glb_scenes, write_glb_scenes, GlbSceneLayout};
+
+fn glb_chunks(bytes: &[u8]) -> Result<(JVal, &[u8]), String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("not a valid binary .glb (missing glTF header)".into());
     }
@@ -249,7 +262,11 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     let json_str = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let root = parse_json(json_str)?;
+    Ok((root, bin))
+}
 
+fn parse_scene_mesh(root: &JVal, bin: &[u8], name: String, scene: Option<&JVal>,
+                    decoded_imgs: &mut BTreeMap<usize, Arc<Texture2D>>) -> Result<Mesh, String> {
     let buffer_views = root.get("bufferViews").and_then(|v| v.as_arr()).ok_or("GLB missing bufferViews")?;
     let accessors = root.get("accessors").and_then(|v| v.as_arr()).ok_or("GLB missing accessors")?;
     let meshes = root.get("meshes").and_then(|v| v.as_arr()).ok_or("GLB missing meshes")?;
@@ -478,21 +495,16 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
             Mat4::from_trs(t, r, s)
         };
 
-        // Find root nodes from default scene (or nodes that are not children of any other node)
+        // Respect an explicit empty scene. Infer roots only for files without scenes.
         let mut root_indices: Vec<usize> = Vec::new();
-        let scene_idx = root.get("scene").and_then(|v| v.as_usize()).unwrap_or(0);
-        if let Some(scenes) = root.get("scenes").and_then(|v| v.as_arr()) {
-            if let Some(sc) = scenes.get(scene_idx).or_else(|| scenes.first()) {
-                if let Some(snodes) = sc.get("nodes").and_then(|v| v.as_arr()) {
-                    for sn in snodes {
-                        if let Some(ni) = sn.as_usize() {
-                            root_indices.push(ni);
-                        }
-                    }
+        if let Some(scene) = scene {
+            if let Some(roots) = scene.get("nodes").and_then(JVal::as_arr) {
+                for item in roots {
+                    let idx = item.as_usize().filter(|&i| i < nodes.len()).ok_or("invalid GLB scene root")?;
+                    root_indices.push(idx);
                 }
             }
-        }
-        if root_indices.is_empty() {
+        } else {
             let mut is_child = vec![false; nodes.len()];
             for n in nodes {
                 if let Some(ch) = n.get("children").and_then(|v| v.as_arr()) {
@@ -535,7 +547,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
             }
         }
     }
-    if mesh_instances.is_empty() {
+    if scene.is_none() && mesh_instances.is_empty() {
         for mi in 0..meshes.len() {
             let raw_name = meshes.get(mi).and_then(|m| m.get("name")).and_then(|v| v.as_str());
             let pname = alloc_part_name(raw_name, mi);
@@ -549,7 +561,6 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
 
     // Decode all PBR materials from glTF `materials[]` (preserving baseColorFactor, metallic,
     // roughness, emissive, names, and per-material embedded PNG baseColorTextures).
-    let mut decoded_imgs: BTreeMap<usize, Arc<Texture2D>> = BTreeMap::new();
     let textures_arr = root.get("textures").and_then(|v| v.as_arr());
     let images_arr = root.get("images").and_then(|v| v.as_arr());
     let mut parsed_mats: Vec<PbrMaterial> = Vec::new();
@@ -791,9 +802,6 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         mesh.tri_part.clear();
     }
 
-    if mesh.tris.is_empty() {
-        return Err("GLB contained no mesh triangles".into());
-    }
     Ok(mesh)
 }
 
@@ -953,6 +961,12 @@ pub fn export_glb_quantized(asset: &AssetState, include_hulls: bool) -> Vec<u8> 
 }
 
 pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize: bool) -> Vec<u8> {
+    let output = append_glb_scene(asset, include_hulls, quantize, scenes::GlbOutput::default());
+    scenes::single_scene(output, quantize)
+}
+
+fn append_glb_scene(asset: &AssetState, include_hulls: bool, quantize: bool,
+                    output: scenes::GlbOutput) -> scenes::GlbOutput {
     let to_yup = |p: Vec3| -> [f32; 3] { [p.x as f32, p.z as f32, (-p.y) as f32] };
 
     struct MeshPack {
@@ -1164,14 +1178,12 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         }
     }
 
-    let mut bin: Vec<u8> = Vec::new();
-    let mut bvs: Vec<String> = Vec::new();
-    let mut accs: Vec<String> = Vec::new();
-    let mut meshes_json: Vec<String> = Vec::new();
-    let mut nodes_json: Vec<String> = Vec::new();
-    let mut scene_nodes: Vec<String> = Vec::new();
-
-    for (mi, pk) in packs.iter().enumerate() {
+    let scenes::GlbOutput {
+        mut bin, mut bvs, mut accs, mut meshes_json, mut nodes_json, mut materials_json, mut images,
+    } = output;
+    let material_base = materials_json.len();
+    for pk in &packs {
+        let mi = meshes_json.len();
         let vcnt = pk.positions.len() / 3;
         let escaped_name = json_escape_str(&pk.name);
 
@@ -1367,6 +1379,7 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
                 r#"{{"bufferView":{bv_idx},"componentType":{comp_type},"count":{},"type":"SCALAR"}}"#,
                 indices.len()
             ));
+            let mat_idx = material_base + mat_idx;
             prims_json.push(format!(
                 r#"{{"attributes":{{{attrs}}},"indices":{acc_idx},"material":{mat_idx}}}"#
             ));
@@ -1377,7 +1390,6 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             prims_json.join(",")
         ));
         nodes_json.push(format!(r#"{{"mesh":{mi},"name":{escaped_name}{node_trs}}}"#));
-        scene_nodes.push(mi.to_string());
     }
 
     let fmt_emissive = |e: [f32; 3]| -> String {
@@ -1389,8 +1401,6 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
     };
 
     // Build glTF materials[] & optional embedded PBR Normal / ORM / AO / Albedo PNG textures
-    let mut textures_chunk = String::new();
-    let mut materials_json: Vec<String> = Vec::new();
 
     if let (Some(ref br), true) = (&asset.bake_report, asset.mesh.has_uvs()) {
         while bin.len() % 4 != 0 { bin.push(0); }
@@ -1413,14 +1423,11 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         bin.extend_from_slice(occ_bytes);
         bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_a},"byteLength":{}}}"#, occ_bytes.len()));
 
-        let mut images = vec![
-            format!(r#"{{"bufferView":{bv_nrm},"mimeType":"image/png"}}"#),
-            format!(r#"{{"bufferView":{bv_occ},"mimeType":"image/png"}}"#),
-        ];
-        let mut textures = vec![
-            r#"{"sampler":0,"source":0}"#.to_string(),
-            r#"{"sampler":0,"source":1}"#.to_string(),
-        ];
+        let normal_tex = images.len();
+        let occlusion_tex = normal_tex + 1;
+        let albedo_tex = normal_tex + 2;
+        images.push(format!(r#"{{"bufferView":{bv_nrm},"mimeType":"image/png"}}"#));
+        images.push(format!(r#"{{"bufferView":{bv_occ},"mimeType":"image/png"}}"#));
 
         let primary_mat = asset
             .mesh
@@ -1437,18 +1444,17 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             bin.extend_from_slice(alb_png);
             bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_c},"byteLength":{}}}"#, alb_png.len()));
             images.push(format!(r#"{{"bufferView":{bv_alb},"mimeType":"image/png"}}"#));
-            textures.push(r#"{"sampler":0,"source":2}"#.to_string());
             if use_packed_orm {
-                r#""baseColorTexture":{"index":2},"metallicRoughnessTexture":{"index":1},"metallicFactor":1.0,"roughnessFactor":1.0"#.to_string()
+                format!(r#""baseColorTexture":{{"index":{albedo_tex}}},"metallicRoughnessTexture":{{"index":{occlusion_tex}}},"metallicFactor":1.0,"roughnessFactor":1.0"#)
             } else {
                 format!(
-                    r#""baseColorTexture":{{"index":2}},"metallicFactor":{:.4},"roughnessFactor":{:.4}"#,
+                    r#""baseColorTexture":{{"index":{albedo_tex}}},"metallicFactor":{:.4},"roughnessFactor":{:.4}"#,
                     primary_mat.metallic, primary_mat.roughness
                 )
             }
         } else if use_packed_orm {
             format!(
-                r#""baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicRoughnessTexture":{{"index":1}},"metallicFactor":1.0,"roughnessFactor":1.0"#,
+                r#""baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicRoughnessTexture":{{"index":{occlusion_tex}}},"metallicFactor":1.0,"roughnessFactor":1.0"#,
                 primary_mat.base_color[0], primary_mat.base_color[1], primary_mat.base_color[2], primary_mat.base_color[3]
             )
         } else {
@@ -1459,11 +1465,6 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             )
         };
 
-        textures_chunk = format!(
-            r#""samplers":[{{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}}],"images":[{}],"textures":[{}],"#,
-            images.join(","),
-            textures.join(",")
-        );
         let mname = if multi_mat_source {
             json_escape_str("asset_baked_pbr")
         } else {
@@ -1471,7 +1472,7 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         };
         let em = if multi_mat_source { String::new() } else { fmt_emissive(primary_mat.emissive) };
         materials_json.push(format!(
-            r#"{{"name":{mname},"pbrMetallicRoughness":{{{pbr_base}}},"normalTexture":{{"index":0}},"occlusionTexture":{{"index":1,"strength":1.0}}{em}}}"#
+            r#"{{"name":{mname},"pbrMetallicRoughness":{{{pbr_base}}},"normalTexture":{{"index":{normal_tex}}},"occlusionTexture":{{"index":{occlusion_tex},"strength":1.0}}{em}}}"#
         ));
     } else if !unbaked_mats.is_empty() {
         for m in &unbaked_mats {
@@ -1493,51 +1494,7 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         r#"{"name":"collision_hull","alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorFactor":[0.20,0.82,0.55,0.30],"metallicFactor":0.0,"roughnessFactor":0.9}}"#.to_string()
     );
 
-    while bin.len() % 4 != 0 { bin.push(0); }
-
-    let ext_chunk = if quantize {
-        r#""extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],"#
-    } else {
-        ""
-    };
-
-    let json = format!(
-        concat!(
-            r#"{{"asset":{{"version":"2.0","generator":"hullyeah"}},{}"scene":0,"scenes":[{{"nodes":[{}]}}],"#,
-            r#""nodes":[{}],"#,
-            r#"{}"#,
-            r#""materials":[{}],"#,
-            r#""meshes":[{}],"#,
-            r#""buffers":[{{"byteLength":{}}}],"#,
-            r#""bufferViews":[{}],"#,
-            r#""accessors":[{}]}}"#
-        ),
-        ext_chunk,
-        scene_nodes.join(","),
-        nodes_json.join(","),
-        textures_chunk,
-        materials_json.join(","),
-        meshes_json.join(","),
-        bin.len(),
-        bvs.join(","),
-        accs.join(","),
-    );
-
-    let mut json_bytes = json.into_bytes();
-    while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
-
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut glb = Vec::with_capacity(total_len);
-    glb.extend_from_slice(b"glTF");
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
-    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    glb.extend_from_slice(&json_bytes);
-    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    glb.extend_from_slice(&bin);
-    glb
+    scenes::GlbOutput { bin, bvs, accs, meshes_json, nodes_json, materials_json, images }
 }
 
 fn extract_part_mesh_and_quads(m: &Mesh, qr: &QuadReport, part_id: u16) -> (Mesh, Option<QuadReport>) {
@@ -3507,6 +3464,8 @@ enum JVal {
     Null,
     Bool(bool),
     Num(f64),
+    // Keep numeric metadata lossless, including integer IDs above 2^53.
+    ExactNum(String),
     Str(String),
     Arr(Vec<JVal>),
     Obj(BTreeMap<String, JVal>),
@@ -3526,21 +3485,21 @@ impl JVal {
         match self { JVal::Num(n) if n.is_finite() => Some(*n), _ => None }
     }
     fn as_usize(&self) -> Option<usize> {
-        match self { JVal::Num(n) if *n >= 0.0 && n.is_finite() => Some(*n as usize), _ => None }
+        match self { JVal::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize), _ => None }
     }
 }
 
 fn parse_json(s: &str) -> Result<JVal, String> {
     let b = s.as_bytes();
     let mut i = 0;
-    parse_jval(b, &mut i, 0)
+    parse_jval(b, &mut i, 0, false)
 }
 
 fn skip_jws(b: &[u8], i: &mut usize) {
     while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') { *i += 1; }
 }
 
-fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
+fn parse_jval(b: &[u8], i: &mut usize, depth: usize, exact_numbers: bool) -> Result<JVal, String> {
     if depth > 64 {
         return Err("GLB JSON nesting limit exceeded".into());
     }
@@ -3557,7 +3516,7 @@ fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
                 let k = parse_jstr(b, i)?;
                 skip_jws(b, i);
                 if *i < b.len() && b[*i] == b':' { *i += 1; } else { return Err("expected ':' in GLB JSON".into()); }
-                let v = parse_jval(b, i, depth + 1)?;
+                let v = parse_jval(b, i, depth + 1, exact_numbers || k == "extras")?;
                 m.insert(k, v);
                 skip_jws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; }
@@ -3570,7 +3529,7 @@ fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
                 skip_jws(b, i);
                 if *i >= b.len() { return Err("unterminated array in GLB JSON".into()); }
                 if b[*i] == b']' { *i += 1; return Ok(JVal::Arr(arr)); }
-                arr.push(parse_jval(b, i, depth + 1)?);
+                arr.push(parse_jval(b, i, depth + 1, exact_numbers)?);
                 skip_jws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; }
             }
@@ -3583,46 +3542,53 @@ fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
             let start = *i;
             while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E') { *i += 1; }
             if *i == start { return Err("unexpected token in GLB JSON".into()); }
-            let n: f64 = std::str::from_utf8(&b[start..*i]).unwrap_or("0").parse().map_err(|_| "bad number in GLB JSON")?;
-            Ok(JVal::Num(n))
+            let token = std::str::from_utf8(&b[start..*i]).map_err(|_| "bad number in GLB JSON")?;
+            let number = token.parse::<f64>().map_err(|_| "bad number in GLB JSON")?;
+            Ok(if exact_numbers { JVal::ExactNum(token.into()) } else { JVal::Num(number) })
         }
     }
 }
 
+fn json_hex_unit(b: &[u8], i: &mut usize) -> Result<u16, String> {
+    let raw = b.get(*i..*i + 4).ok_or("short GLB Unicode escape")?;
+    let hex = std::str::from_utf8(raw).map_err(|_| "invalid GLB Unicode escape")?;
+    let n = u16::from_str_radix(hex, 16).map_err(|_| "invalid GLB Unicode escape")?;
+    *i += 4;
+    Ok(n)
+}
+
+fn json_escape(b: &[u8], i: &mut usize) -> Result<char, String> {
+    let esc = *b.get(*i).ok_or("incomplete GLB string escape")?;
+    *i += 1;
+    match esc {
+        b'n' => Ok('\n'), b'r' => Ok('\r'), b't' => Ok('\t'), b'b' => Ok('\x08'), b'f' => Ok('\x0c'),
+        b'"' | b'\\' | b'/' => Ok(esc as char),
+        b'u' => {
+            let first = json_hex_unit(b, i)?;
+            if (0xd800..=0xdbff).contains(&first) {
+                if b.get(*i..*i + 2) != Some(b"\\u") { return Err("unpaired GLB Unicode surrogate".into()); }
+                *i += 2;
+                let second = json_hex_unit(b, i)?;
+                return char::decode_utf16([first, second]).next().unwrap().map_err(|_| "invalid GLB Unicode pair".into());
+            }
+            char::from_u32(first as u32).ok_or_else(|| "invalid GLB Unicode scalar".into())
+        }
+        _ => Err("invalid GLB string escape".into()),
+    }
+}
+
 fn parse_jstr(b: &[u8], i: &mut usize) -> Result<String, String> {
-    if *i >= b.len() || b[*i] != b'"' { return Err("expected string in GLB JSON".into()); }
+    if b.get(*i) != Some(&b'"') { return Err("expected string in GLB JSON".into()); }
     *i += 1;
     let mut out = String::new();
-    while *i < b.len() {
-        let c = b[*i];
-        *i += 1;
-        if c == b'"' { return Ok(out); }
-        if c == b'\\' && *i < b.len() {
-            let esc = b[*i]; *i += 1;
-            match esc {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'b' => out.push('\x08'),
-                b'f' => out.push('\x0C'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'u' if *i + 4 <= b.len() => {
-                    if let Ok(hex) = std::str::from_utf8(&b[*i..*i + 4]) {
-                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                            }
-                        }
-                    }
-                    *i += 4;
-                }
-                _ => out.push(esc as char),
-            }
-        } else {
-            out.push(c as char);
+    loop {
+        let start = *i;
+        while matches!(b.get(*i), Some(&c) if c >= 0x20 && c != b'"' && c != b'\\') { *i += 1; }
+        out.push_str(std::str::from_utf8(&b[start..*i]).map_err(|_| "invalid GLB UTF-8")?);
+        match b.get(*i) {
+            Some(b'"') => { *i += 1; return Ok(out); }
+            Some(b'\\') => { *i += 1; out.push(json_escape(b, i)?); }
+            _ => return Err("invalid or unterminated string in GLB JSON".into()),
         }
     }
-    Err("unterminated string in GLB JSON".into())
 }

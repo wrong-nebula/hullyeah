@@ -173,6 +173,16 @@ const zebraBytes  = await exportAsset(pipeline, "zebra_png");  // 4-view Class-A
 
 ---
 
+## GLBs with multiple scenes
+
+A GLB can store separately authored levels of detail as named scenes. Loading one through the CLI, MCP, or a WASM session applies the pipeline and its assertions to each scene that contains triangles. For example, this welds each level independently and writes all levels back to the same file.
+
+```sh
+hullyeah eval --in levels.glb --strict -e '| weld(eps=0.000001)' --out levels-clean.glb
+```
+
+GLB and quantized GLB output preserve scene order, names, empty scenes, the optional default scene, and asset and scene `extras`. The static mesh importer bakes each scene's node transforms into its geometry. Mesh summaries and single-asset export formats use the default scene when it contains triangles, or the first scene that does. A strict failure, undo, or checkpoint rollback applies to the whole document.
+
 ## Build From Source
 
 ```bash
