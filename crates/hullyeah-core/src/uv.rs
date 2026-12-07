@@ -548,6 +548,13 @@ fn pack_maxrects(
         return None;
     }
     let mut free = vec![Rect { x: pad, y: pad, w: side - pad, h: side - pad }];
+    let mut is_new: Vec<bool> = Vec::new();
+    // suffix minimum of the smaller padded side of all charts still to place (rects narrower than this fit nothing)
+    let mut suf_min = vec![f64::INFINITY; order.len() + 1];
+    for k in (0..order.len()).rev() {
+        let c = &charts[order[k]];
+        suf_min[k] = suf_min[k + 1].min((c.w + pad).min(c.h + pad));
+    }
     let mut placements = vec![Placement { x: 0.0, y: 0.0, rotated: false }; charts.len()];
 
     let score_fit = |fr: Rect, rw: f64, rh: f64| -> (f64, f64) {
@@ -561,7 +568,7 @@ fn pack_maxrects(
         }
     };
 
-    for &ci in order {
+    for (oi, &ci) in order.iter().enumerate() {
         let ch = &charts[ci];
         let rw = ch.w + pad;
         let rh = ch.h + pad;
@@ -595,11 +602,14 @@ fn pack_maxrects(
         placements[ci] = Placement { x: placed.x, y: placed.y, rotated };
 
         let mut next_free = Vec::with_capacity(free.len() + 4);
+        is_new.clear();
         for fr in &free {
             if !rects_intersect(*fr, placed) {
                 next_free.push(*fr);
+                is_new.push(false);
                 continue;
             }
+            let before = next_free.len();
             if placed.x > fr.x + 1e-9 && placed.x < fr.x + fr.w {
                 next_free.push(Rect { x: fr.x, y: fr.y, w: placed.x - fr.x, h: fr.h });
             }
@@ -614,7 +624,23 @@ fn pack_maxrects(
                 let ny = placed.y + placed.h;
                 next_free.push(Rect { x: fr.x, y: ny, w: fr.w, h: fr.y + fr.h - ny });
             }
+            for _ in before..next_free.len() {
+                is_new.push(true);
+            }
         }
+        // Free rects narrower than every chart still to place can never be used: drop them.
+        let m = suf_min[oi + 1] - 1e-9;
+        let mut kept = 0;
+        for r in 0..next_free.len() {
+            let fr = next_free[r];
+            if fr.w >= m && fr.h >= m {
+                next_free[kept] = fr;
+                is_new[kept] = is_new[r];
+                kept += 1;
+            }
+        }
+        next_free.truncate(kept);
+        is_new.truncate(kept);
 
         free.clear();
         for i in 0..next_free.len() {
@@ -624,6 +650,10 @@ fn pack_maxrects(
             }
             let mut contained = false;
             for j in 0..next_free.len() {
+                // Two surviving old rects were already checked against each other in an earlier round.
+                if !is_new[i] && !is_new[j] {
+                    continue;
+                }
                 if i != j && rect_contains(next_free[j], a) {
                     if !rect_contains(a, next_free[j]) || j < i {
                         contained = true;
