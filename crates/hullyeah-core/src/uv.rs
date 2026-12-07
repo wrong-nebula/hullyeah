@@ -128,12 +128,15 @@ fn unwrap_with_precomputed(
     // Never merge adjacent triangles across different PBR materials or named assembly sub-parts!
     let has_mats = mesh.has_materials();
     let has_parts = mesh.has_parts();
+    // Iterate edges in sorted order: HashMap order is random per process, so charts (and pack times) differed run to run.
+    let mut et_sorted: Vec<(&(usize, usize), &Vec<usize>)> = edge_tris.iter().collect();
+    et_sorted.sort_by_key(|e| *e.0);
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     if cfg.seam_blend > 0.0 {
         let mut v_deg = vec![0usize; mesh.verts.len()];
         let mut edge_len_sum = 0.0;
         let mut edge_len_cnt = 0usize;
-        for &(u, v) in edge_tris.keys() {
+        for &(&(u, v), _) in &et_sorted {
             v_deg[u] += 1;
             v_deg[v] += 1;
             edge_len_sum += (mesh.verts[v] - mesh.verts[u]).len();
@@ -142,7 +145,7 @@ fn unwrap_with_precomputed(
         let mean_e = edge_len_sum / edge_len_cnt.max(1) as f64;
         let bb = mesh.aabb();
         let bb_sz = bb.size();
-        for (&(u, v), ts) in edge_tris {
+        for &(&(u, v), ts) in &et_sorted {
             if ts.len() == 2 {
                 if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
                     || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])
@@ -158,7 +161,7 @@ fn unwrap_with_precomputed(
             }
         }
     } else {
-        for ts in edge_tris.values() {
+        for &(_, ts) in &et_sorted {
             if ts.len() == 2 {
                 if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
                     || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])
