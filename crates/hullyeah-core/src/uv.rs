@@ -55,16 +55,16 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
     let mut best_uvs: Vec<[Vec2; 3]> = Vec::new();
     let mut best_rep = UvReport { charts: 0, coverage: 0.0, overlapping_charts: 0, texel_cv: 0.0 };
 
-    for &ci in order.iter().take(2) {
-        let (uvs, rep, _) = unwrap_with_precomputed(
-            mesh,
-            &normals,
-            &areas,
-            &edge_tris,
-            max_angle_deg,
-            margin,
-            UV_CONFIGS[ci],
-        );
+    let top: Vec<usize> = order.iter().take(2).copied().collect();
+    let run_cfg = |ci: usize| unwrap_with_precomputed(mesh, &normals, &areas, &edge_tris, max_angle_deg, margin, UV_CONFIGS[ci]);
+    #[cfg(not(target_arch = "wasm32"))]
+    let cfg_results: Vec<(Vec<[Vec2; 3]>, UvReport, Vec<usize>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = top.iter().map(|&ci| { let f = &run_cfg; s.spawn(move || f(ci)) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    #[cfg(target_arch = "wasm32")]
+    let cfg_results: Vec<(Vec<[Vec2; 3]>, UvReport, Vec<usize>)> = top.iter().map(|&ci| run_cfg(ci)).collect();
+    for (uvs, rep, _) in cfg_results {
         let obj = rep.coverage - 0.08 * rep.texel_cv;
         if obj > best_obj {
             best_obj = obj;
@@ -336,7 +336,7 @@ fn unwrap_with_precomputed(
     let mut best_side = f64::INFINITY;
     let mut best_placements: Vec<Placement> = Vec::new();
 
-    for order in [&order_area, &order_max, &order_perim, &order_height] {
+    let search = |order: &Vec<usize>| -> (f64, Option<Vec<Placement>>) {
         let mut side = (total_box_area.sqrt() * 1.02).max(max_dim / (1.0 - 2.0 * margin).max(0.5));
         while pack_maxrects(&charts, order, side, margin, cfg.pack_rule).is_none() {
             side *= 1.18;
@@ -351,8 +351,19 @@ fn unwrap_with_precomputed(
                 lo = mid;
             }
         }
+        (hi, pack_maxrects(&charts, order, hi, margin, cfg.pack_rule))
+    };
+    let orders: [&Vec<usize>; 4] = [&order_area, &order_max, &order_perim, &order_height];
+    #[cfg(not(target_arch = "wasm32"))]
+    let results: Vec<(f64, Option<Vec<Placement>>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = orders.iter().map(|&o| { let f = &search; s.spawn(move || f(o)) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    #[cfg(target_arch = "wasm32")]
+    let results: Vec<(f64, Option<Vec<Placement>>)> = orders.iter().map(|&o| search(o)).collect();
+    for (hi, pl) in results {
         if hi < best_side {
-            if let Some(pl) = pack_maxrects(&charts, order, hi, margin, cfg.pack_rule) {
+            if let Some(pl) = pl {
                 best_side = hi;
                 best_placements = pl;
             }
