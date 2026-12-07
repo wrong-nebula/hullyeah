@@ -301,11 +301,19 @@ fn unwrap_with_precomputed(
             relax_chart_arap(mesh, &c_tris, &mut raw_uvs, 8);
         }
 
-        let base_chart = build_obb_chart(c_tris, raw_uvs);
-        if cfg.split_fill_thresh > 0.0 && cfg.split_max_depth > 0 {
-            split_low_fill_chart(base_chart, cfg.split_fill_thresh, cfg.split_max_depth, &mut charts);
+        let mut pieces: Vec<(Vec<usize>, Vec<[Vec2; 3]>)> = Vec::new();
+        if UV_OVERLAP_GUARD.load(std::sync::atomic::Ordering::Relaxed) {
+            overlap_guard(mesh, normals, areas, c_tris, raw_uvs, n_dir, 3, &mut pieces);
         } else {
-            charts.push(base_chart);
+            pieces.push((c_tris, raw_uvs));
+        }
+        for (p_tris, p_uvs) in pieces {
+            let base_chart = build_obb_chart(p_tris, p_uvs);
+            if cfg.split_fill_thresh > 0.0 && cfg.split_max_depth > 0 {
+                split_low_fill_chart(base_chart, cfg.split_fill_thresh, cfg.split_max_depth, &mut charts);
+            } else {
+                charts.push(base_chart);
+            }
         }
     }
 
@@ -404,6 +412,206 @@ fn unwrap_with_precomputed(
         texel_cv,
     };
     (out_uvs, rep, final_tri_chart)
+}
+
+/// When set (uv_pack(guard=true)), every projected chart is checked for 2D triangle overlaps (folds); offending
+/// triangles are moved into their own re-projected charts (recursively, depth-limited).
+pub static UV_OVERLAP_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn tri2d_overlap(a: &[Vec2; 3], b: &[Vec2; 3]) -> bool {
+    for (t, o) in [(a, b), (b, a)] {
+        for i in 0..3 {
+            let p = t[i];
+            let q = t[(i + 1) % 3];
+            let nx = -(q.y - p.y);
+            let ny = q.x - p.x;
+            let len = (nx * nx + ny * ny).sqrt();
+            if len < 1e-14 {
+                continue;
+            }
+            let tol = len * 1e-6;
+            let (mut amin, mut amax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for v in t.iter() {
+                let d = nx * v.x + ny * v.y;
+                amin = amin.min(d);
+                amax = amax.max(d);
+            }
+            let (mut bmin, mut bmax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for v in o.iter() {
+                let d = nx * v.x + ny * v.y;
+                bmin = bmin.min(d);
+                bmax = bmax.max(d);
+            }
+            if amax <= bmin + tol || bmax <= amin + tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn project_group(mesh: &Mesh, normals: &[Vec3], areas: &[f64], tris: &[usize]) -> (Vec<[Vec2; 3]>, Vec3) {
+    let mut an = Vec3::ZERO;
+    for &t in tris {
+        an = an + normals[t] * areas[t].max(1e-12);
+    }
+    let n_dir = if an.len_sq() > 1e-18 { an.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
+    let up = if n_dir.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let t_ax = up.cross(n_dir).norm();
+    let b_ax = n_dir.cross(t_ax).norm();
+    let uvs = tris
+        .iter()
+        .map(|&ti| {
+            let tri = mesh.tris[ti];
+            let mut q = [Vec2::ZERO; 3];
+            for k in 0..3 {
+                let p = mesh.verts[tri[k]];
+                q[k] = Vec2::new(p.dot(t_ax), p.dot(b_ax));
+            }
+            q
+        })
+        .collect();
+    (uvs, n_dir)
+}
+
+fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+    while p[x] != x {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlap_guard(
+    mesh: &Mesh,
+    normals: &[Vec3],
+    areas: &[f64],
+    tris: Vec<usize>,
+    uvs: Vec<[Vec2; 3]>,
+    n_dir: Vec3,
+    depth: usize,
+    out: &mut Vec<(Vec<usize>, Vec<[Vec2; 3]>)>,
+) {
+    let n = tris.len();
+    if n < 2 {
+        out.push((tris, uvs));
+        return;
+    }
+    let mut mn = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut mx = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut area = 0.0;
+    for t in &uvs {
+        for v in t.iter() {
+            mn = Vec2::new(mn.x.min(v.x), mn.y.min(v.y));
+            mx = Vec2::new(mx.x.max(v.x), mx.y.max(v.y));
+        }
+        area += 0.5 * ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x)).abs();
+    }
+    let cell = ((area / n as f64).sqrt() * 2.0).max(1e-9);
+    let gw = (((mx.x - mn.x) / cell).ceil() as usize).clamp(1, 256);
+    let gh = (((mx.y - mn.y) / cell).ceil() as usize).clamp(1, 256);
+    let cx = ((mx.x - mn.x) / gw as f64).max(1e-12);
+    let cy = ((mx.y - mn.y) / gh as f64).max(1e-12);
+    let cell_of = |x: f64, y: f64| -> (usize, usize) {
+        (
+            (((x - mn.x) / cx) as isize).clamp(0, gw as isize - 1) as usize,
+            (((y - mn.y) / cy) as isize).clamp(0, gh as isize - 1) as usize,
+        )
+    };
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); gw * gh];
+    let mut rng: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(n);
+    for (i, t) in uvs.iter().enumerate() {
+        let (x0, y0) = cell_of(t[0].x.min(t[1].x).min(t[2].x), t[0].y.min(t[1].y).min(t[2].y));
+        let (x1, y1) = cell_of(t[0].x.max(t[1].x).max(t[2].x), t[0].y.max(t[1].y).max(t[2].y));
+        rng.push((x0, y0, x1, y1));
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                grid[gy * gw + gx].push(i as u32);
+            }
+        }
+    }
+    let mut bad = vec![false; n];
+    let mut stamp = vec![usize::MAX; n];
+    let mut any = false;
+    for i in 0..n {
+        let (x0, y0, x1, y1) = rng[i];
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                for &j in &grid[gy * gw + gx] {
+                    let j = j as usize;
+                    if j <= i || stamp[j] == i {
+                        continue;
+                    }
+                    stamp[j] = i;
+                    if bad[i] || bad[j] {
+                        continue;
+                    }
+                    if tri2d_overlap(&uvs[i], &uvs[j]) {
+                        let di = normals[tris[i]].dot(n_dir);
+                        let dj = normals[tris[j]].dot(n_dir);
+                        if di < dj {
+                            bad[i] = true;
+                        } else {
+                            bad[j] = true;
+                        }
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        out.push((tris, uvs));
+        return;
+    }
+    let mut keep_t = Vec::new();
+    let mut keep_u = Vec::new();
+    let mut off: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if bad[i] {
+            off.push(tris[i]);
+        } else {
+            keep_t.push(tris[i]);
+            keep_u.push(uvs[i]);
+        }
+    }
+    if !keep_t.is_empty() {
+        out.push((keep_t, keep_u));
+    }
+    let mut parent: Vec<usize> = (0..off.len()).collect();
+    let mut first_at: HashMap<usize, usize> = HashMap::new();
+    for (k, &ti) in off.iter().enumerate() {
+        for &v in mesh.tris[ti].iter() {
+            if let Some(&o) = first_at.get(&v) {
+                let a = uf_find(&mut parent, k);
+                let b = uf_find(&mut parent, o);
+                if a != b {
+                    parent[a] = b;
+                }
+            } else {
+                first_at.insert(v, k);
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for k in 0..off.len() {
+        let r = uf_find(&mut parent, k);
+        groups.entry(r).or_default().push(off[k]);
+    }
+    let mut keys: Vec<usize> = groups.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let g = groups.remove(&key).unwrap();
+        let (gu, gn) = project_group(mesh, normals, areas, &g);
+        if depth > 0 {
+            overlap_guard(mesh, normals, areas, g, gu, gn, depth - 1, out);
+        } else {
+            for (t, q) in g.into_iter().zip(gu.into_iter()) {
+                out.push((vec![t], vec![q]));
+            }
+        }
+    }
 }
 
 /// Align `raw_uvs` to its exact minimum-area 2D OBB (oriented so `w >= h`) and compute UV area.

@@ -1245,6 +1245,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
             "uv_pack" => {
                 let angle = opt_f64(&call, "angle")?.unwrap_or(45.0);
                 let margin = opt_f64(&call, "margin")?.unwrap_or(0.01);
+                hullyeah_core::uv::UV_OVERLAP_GUARD.store(opt_bool(&call, "guard")?.unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
                 let rep = unwrap_and_pack_uvs(&mut asset.mesh, angle, margin);
                 asset.uv_report = Some(rep);
             }
