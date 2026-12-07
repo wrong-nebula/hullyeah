@@ -77,6 +77,15 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
         }
     })
 }
+/// Register a file's bytes under a path for load()/bake_maps(high=).
+#[no_mangle] pub extern "C" fn hullyeah_vfs_put(path_ptr: *const u8, path_len: usize, data_ptr: *const u8, data_len: usize) -> u32 {
+    let path = match unsafe { read_utf8(path_ptr, path_len) } { Ok(v) => v, Err(e) => return STATE.with(|s| s.borrow_mut().set_err(e)) };
+    let data = if data_len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec() };
+    let n = data.len();
+    hullyeah_lang::vfs_put(&path, data);
+    STATE.with(|s| s.borrow_mut().set_ok_str(format!("{n}")))
+}
+#[no_mangle] pub extern "C" fn hullyeah_vfs_clear() { hullyeah_lang::vfs_clear(); }
 #[no_mangle] pub extern "C" fn hullyeah_session_eval(id: u32, ptr: *const u8, len: usize, strict: u32) -> u32 {
     let code = match unsafe { read_utf8(ptr, len) } { Ok(v) => v, Err(e) => return STATE.with(|s| s.borrow_mut().set_err(e)) };
     STATE.with(|st| {

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,7 +15,6 @@ use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_stl};
 use hullyeah_core::local::{local_remesh, LocalRemeshOptions, LocalSelection};
 use hullyeah_core::math::Vec3;
 use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
-#[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
 use hullyeah_core::physics::compute_physics_report;
 use hullyeah_core::quad::{quadrify_retopo, QuadOptions};
@@ -843,10 +841,10 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 };
             }
             "load" => {
-                #[cfg(not(target_arch = "wasm32"))]
+                // load() reads the in-memory file table first (WASM has no filesystem)
                 {
                     let path = get_str(&call, 0, "path")?;
-                    let bytes = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+                    let bytes = vfs_read(&path)?;
                     let ext = path.rsplit('.').next().unwrap_or("");
                     let name = lhs_name.clone().unwrap_or_else(|| {
                         path.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset").to_string()
@@ -874,11 +872,6 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                         fair_report: None,
                         stabilize_report: None,
                     };
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = call;
-                    return Err("load(path) requires native filesystem; in WASM pass bytes via loadMesh()".into());
                 }
             }
             "weld" => {
@@ -1266,7 +1259,14 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 if let Some(v) = opt_f64(&call, "ray2")? { bo.ray2 = v; }
                 if let Some(v) = opt_bool(&call, "texel_center")? { bo.texel_center = v; }
                 if let Some(p) = call.kw.get("pick").and_then(|v| v.as_str().ok()) { bo.nearest = p == "nearest"; }
-                let high = asset.high_mesh.as_deref().unwrap_or(&asset.mesh);
+                let loaded_high: Option<Mesh> = match call.kw.get("high").and_then(|v| v.as_str().ok()) {
+                    Some(p) => {
+                        let bytes = vfs_read(&p).map_err(|e| format!("high: {e}"))?;
+                        Some(parse_glb(&bytes, "high".to_string())?)
+                    }
+                    None => None,
+                };
+                let high = loaded_high.as_ref().or(asset.high_mesh.as_deref()).unwrap_or(&asset.mesh);
                 let br = bake_pbr_maps_ext(&asset.mesh, high, res, samples, ao_mode, use_gpu, bo)?;
                 asset.bake_report = Some(Arc::new(br));
             }
@@ -1727,4 +1727,20 @@ assert tris <= 5
         assert!(ft.summary.contains("fair: iters=") && ft.summary.contains("stabilize: margin=") && ft.summary.contains("audit: islands=1"));
         assert!(ft.json.contains("\"fair\":") && ft.json.contains("\"stabilize\":") && ft.json.contains("\"audit\":"));
     }
+}
+
+// ---- in-memory file table so load("x.glb") and bake_maps(high="x.glb") work in WASM ----
+static VFS: std::sync::Mutex<BTreeMap<String, Arc<Vec<u8>>>> = std::sync::Mutex::new(BTreeMap::new());
+/// Register file bytes under a path; load() / bake_maps(high=) look here before the real filesystem.
+pub fn vfs_put(path: &str, bytes: Vec<u8>) {
+    VFS.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_string(), Arc::new(bytes));
+}
+pub fn vfs_clear() {
+    VFS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+fn vfs_read(path: &str) -> Result<Vec<u8>, String> {
+    if let Some(b) = VFS.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return Ok(b.as_ref().clone());
+    }
+    fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))
 }
