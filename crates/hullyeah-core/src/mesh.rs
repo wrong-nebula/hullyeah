@@ -14,6 +14,36 @@ pub struct Texture2D {
 }
 
 impl Texture2D {
+    /// Texel-centre-correct bilinear sample with wrap (texel i covers [i, i+1)/W, centre at (i+0.5)/W).
+    pub fn sample_bilinear_tc(&self, u: f64, v: f64) -> [f64; 4] {
+        if self.width == 0 || self.height == 0 || self.rgba.len() < (self.width * self.height * 4) as usize {
+            return [0.74, 0.78, 0.84, 1.0];
+        }
+        let (wd, ht) = (self.width as i64, self.height as i64);
+        let fx = u.rem_euclid(1.0) * wd as f64 - 0.5;
+        let fy = v.rem_euclid(1.0) * ht as f64 - 0.5;
+        let xf = fx.floor();
+        let yf = fy.floor();
+        let tx = fx - xf;
+        let ty = fy - yf;
+        let x0 = (xf as i64).rem_euclid(wd) as u32;
+        let y0 = (yf as i64).rem_euclid(ht) as u32;
+        let x1 = ((xf as i64) + 1).rem_euclid(wd) as u32;
+        let y1 = ((yf as i64) + 1).rem_euclid(ht) as u32;
+        let px = |x: u32, y: u32| -> [f64; 4] {
+            let o = ((y * self.width + x) * 4) as usize;
+            [self.rgba[o] as f64 / 255.0, self.rgba[o + 1] as f64 / 255.0, self.rgba[o + 2] as f64 / 255.0, self.rgba[o + 3] as f64 / 255.0]
+        };
+        let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let top = c00[k] + (c10[k] - c00[k]) * tx;
+            let bot = c01[k] + (c11[k] - c01[k]) * tx;
+            out[k] = top + (bot - top) * ty;
+        }
+        out
+    }
+
     /// Bilinearly sample texture at glTF UV `(u, v)` (`u` left->right, `v` top->bottom in `[0,1]`).
     pub fn sample_bilinear(&self, u: f64, v: f64) -> [f64; 4] {
         if self.width == 0 || self.height == 0 || self.rgba.len() < (self.width * self.height * 4) as usize {

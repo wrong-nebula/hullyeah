@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use hullyeah_core::bake::{bake_pbr_maps_with_options, AoMode};
+use hullyeah_core::bake::{bake_pbr_maps_ext, AoMode, BakeOpts};
 use hullyeah_core::bvh::TriBvh;
 use hullyeah_core::cad::{align_principal, flatten_base, simplify_planar};
 use hullyeah_core::form::{
@@ -1258,15 +1258,16 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     _ => AoMode::FastSdf,
                 };
                 let use_gpu = opt_bool(&call, "gpu")?.unwrap_or(false);
+                let mut bo = BakeOpts::default();
+                bo.ao_none = matches!(call.kw.get("ao").and_then(|v| v.as_str().ok()).as_deref(), Some("none") | Some("off"));
+                if let Some(v) = opt_f64(&call, "cage")? { bo.cage = v; }
+                if let Some(v) = opt_f64(&call, "ray")? { bo.ray = v; }
+                if let Some(v) = opt_f64(&call, "cage2")? { bo.cage2 = v; }
+                if let Some(v) = opt_f64(&call, "ray2")? { bo.ray2 = v; }
+                if let Some(v) = opt_bool(&call, "texel_center")? { bo.texel_center = v; }
+                if let Some(p) = call.kw.get("pick").and_then(|v| v.as_str().ok()) { bo.nearest = p == "nearest"; }
                 let high = asset.high_mesh.as_deref().unwrap_or(&asset.mesh);
-                let br = bake_pbr_maps_with_options(
-                    &asset.mesh,
-                    high,
-                    res,
-                    samples,
-                    ao_mode,
-                    use_gpu,
-                )?;
+                let br = bake_pbr_maps_ext(&asset.mesh, high, res, samples, ao_mode, use_gpu, bo)?;
                 asset.bake_report = Some(Arc::new(br));
             }
             "decompose" | "hulls" => {

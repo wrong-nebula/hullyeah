@@ -319,6 +319,29 @@ pub fn bake_pbr_maps_with_mode(
     bake_pbr_maps_with_options(low, high, resolution, samples, ao_mode, false)
 }
 
+/// Bake ray options. \`Default\` keeps the previous behaviour (one pass, cage = ray = 8% of the low bbox diagonal,
+/// first hit from the cage).
+#[derive(Debug, Clone, Copy)]
+pub struct BakeOpts {
+    /// pass A: outward cage offset and inward ray length, as fractions of the low mesh's bbox diagonal
+    pub cage: f64,
+    pub ray: f64,
+    /// optional pass B, tried when pass A finds nothing (0 = off)
+    pub cage2: f64,
+    pub ray2: f64,
+    /// true: take the hit nearest to the low surface (both directions); false: first hit from the cage
+    pub nearest: bool,
+    /// skip the AO bake (AO map = white)
+    pub ao_none: bool,
+    /// texel-centre-correct bilinear lookup of the source texture
+    pub texel_center: bool,
+}
+impl Default for BakeOpts {
+    fn default() -> Self {
+        BakeOpts { cage: 0.08, ray: 0.08, cage2: 0.0, ray2: 0.0, nearest: false, ao_none: false, texel_center: false }
+    }
+}
+
 pub fn bake_pbr_maps_with_options(
     low: &Mesh,
     high: &Mesh,
@@ -326,6 +349,18 @@ pub fn bake_pbr_maps_with_options(
     samples: usize,
     ao_mode: AoMode,
     use_gpu: bool,
+) -> Result<BakeReport, String> {
+    bake_pbr_maps_ext(low, high, resolution, samples, ao_mode, use_gpu, BakeOpts::default())
+}
+
+pub fn bake_pbr_maps_ext(
+    low: &Mesh,
+    high: &Mesh,
+    resolution: u32,
+    samples: usize,
+    ao_mode: AoMode,
+    use_gpu: bool,
+    opts: BakeOpts,
 ) -> Result<BakeReport, String> {
     if !low.has_uvs() {
         return Err("bake_maps requires UVs on the mesh (run `| uv_pack()` first)".into());
@@ -343,7 +378,7 @@ pub fn bake_pbr_maps_with_options(
         return Err("bake_maps source mesh has no triangles".into());
     }
 
-    let sdf_opt = if ao_mode == AoMode::FastSdf {
+    let sdf_opt = if ao_mode == AoMode::FastSdf && !opts.ao_none {
         Some(SdfGrid::build(high, 48))
     } else {
         None
@@ -351,7 +386,8 @@ pub fn bake_pbr_maps_with_options(
 
     let bb: Aabb = low.aabb();
     let diag = bb.size().len().max(1e-4);
-    let max_ray_dist = diag * 0.08;
+    let (cg1, rd1, cg2, rd2) = (diag * opts.cage, diag * opts.ray, diag * opts.cage2, diag * opts.ray2);
+    let tc = opts.texel_center;
     let ao_radius = diag * 0.40;
     let ray_eps = diag * 4.0e-3;
 
@@ -558,7 +594,7 @@ pub fn bake_pbr_maps_with_options(
                             let (p_hi, n_hi, hi_hit) = if same_mesh {
                                 (pos, n_low, Some((bt.ti, [w0, w1, w2])))
                             } else {
-                                project_to_high_bary(&bvh, pos, n_low, max_ray_dist)
+                                project_ext(&bvh, pos, n_low, cg1, rd1, cg2, rd2, opts.nearest)
                             };
 
                             let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
@@ -574,13 +610,15 @@ pub fn bake_pbr_maps_with_options(
                             l_norm[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
 
                             if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut l_alb, hi_hit) {
-                                let col = sample_high_albedo(high, hi_ti, hb);
+                                let col = sample_high_albedo(high, hi_ti, hb, tc);
                                 alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                                 alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
                                 alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
                             }
 
-                            let ao = if gpu_active {
+                            let ao = if opts.ao_none {
+                                1.0
+                            } else if gpu_active {
                                 let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f32
                                     * (std::f32::consts::TAU / 65536.0);
                                 l_gpu_texels.push((
@@ -818,24 +856,50 @@ pub fn bake_pbr_maps_with_options(
     })
 }
 
-fn project_to_high_bary(
-    bvh: &TriBvh,
-    pos: Vec3,
-    n_low: Vec3,
-    max_dist: f64,
-) -> (Vec3, Vec3, Option<(usize, [f64; 3])>) {
-    let ray_start = pos + n_low * max_dist;
-    let ray_dir = n_low * -1.0;
-    if let Some((t, nh, ti, bary)) = bvh.ray_hit_bary(ray_start, ray_dir, 0.0, max_dist * 2.0) {
-        if nh.dot(n_low) > 0.05 {
-            return (ray_start + ray_dir * t, nh, Some((ti, bary)));
+#[allow(clippy::too_many_arguments)]
+fn project_ext(bvh: &TriBvh, pos: Vec3, n: Vec3, c1: f64, r1: f64, c2: f64, r2: f64, nearest: bool) -> (Vec3, Vec3, Option<(usize, [f64; 3])>) {
+    if let Some(h) = cast_pass(bvh, pos, n, c1, r1, nearest) {
+        return h;
+    }
+    if c2 > 0.0 || r2 > 0.0 {
+        if let Some(h) = cast_pass(bvh, pos, n, c2, r2, nearest) {
+            return h;
         }
     }
     if let Some((pt, nh, ti, bary, _)) = bvh.closest_point_bary(pos) {
-        let out_n = if nh.dot(n_low) >= 0.0 { nh } else { nh * -1.0 };
+        let out_n = if nh.dot(n) >= 0.0 { nh } else { nh * -1.0 };
         return (pt, out_n, Some((ti, bary)));
     }
-    (pos, n_low, None)
+    (pos, n, None)
+}
+
+fn cast_pass(bvh: &TriBvh, pos: Vec3, n: Vec3, ext: f64, dist: f64, nearest: bool) -> Option<(Vec3, Vec3, Option<(usize, [f64; 3])>)> {
+    if !nearest {
+        let start = pos + n * ext;
+        let dir = n * -1.0;
+        if let Some((t, nh, ti, bary)) = bvh.ray_hit_bary(start, dir, 0.0, ext + dist) {
+            if nh.dot(n) > 0.05 {
+                return Some((start + dir * t, nh, Some((ti, bary))));
+            }
+        }
+        return None;
+    }
+    let mut best: Option<(f64, Vec3, Vec3, usize, [f64; 3])> = None;
+    if dist > 0.0 {
+        if let Some((t, nh, ti, b)) = bvh.ray_hit_bary(pos, n * -1.0, 0.0, dist) {
+            if nh.dot(n) > 0.05 {
+                best = Some((t, pos - n * t, nh, ti, b));
+            }
+        }
+    }
+    if ext > 0.0 {
+        if let Some((t, nh, ti, b)) = bvh.ray_hit_bary(pos, n, 0.0, ext) {
+            if nh.dot(n) > 0.05 && best.map_or(true, |bb| t < bb.0) {
+                best = Some((t, pos + n * t, nh, ti, b));
+            }
+        }
+    }
+    best.map(|(_, p, nh, ti, b)| (p, nh, Some((ti, b))))
 }
 
 /// IEC 61966-2-1 linear RGB -> sRGB conversion (for glTF `baseColorFactor` -> sRGB PNG texels).
@@ -862,7 +926,7 @@ pub(crate) fn srgb_to_linear(c: f64) -> f64 {
 
 /// Sample sRGB albedo at `(tri_idx, bary)` on `high`, combining per-material `baseColorFactor`
 /// (linear), per-material or mesh-level `baseColorTexture` (sRGB), and optional `COLOR_0`.
-fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
+fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3], tc: bool) -> [f64; 3] {
     let mat = high.tri_material(tri_idx);
     let mut lin = mat
         .map(|m| [m.base_color[0] as f64, m.base_color[1] as f64, m.base_color[2] as f64])
@@ -874,7 +938,7 @@ fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
         if let Some(uv3) = high.uvs.get(tri_idx) {
             let u = uv3[0].x * bary[0] + uv3[1].x * bary[1] + uv3[2].x * bary[2];
             let v_obj = uv3[0].y * bary[0] + uv3[1].y * bary[1] + uv3[2].y * bary[2];
-            let s = tex.sample_bilinear(u, 1.0 - v_obj);
+            let s = if tc { tex.sample_bilinear_tc(u, 1.0 - v_obj) } else { tex.sample_bilinear(u, 1.0 - v_obj) };
             let tl = [srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2])];
             lin = [lin[0] * tl[0], lin[1] * tl[1], lin[2] * tl[2]];
             has_any = true;
