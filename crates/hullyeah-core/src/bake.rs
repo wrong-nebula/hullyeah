@@ -331,7 +331,8 @@ pub fn bake_pbr_maps_with_options(
         return Err("bake_maps requires UVs on the mesh (run `| uv_pack()` first)".into());
     }
     let gpu_active = use_gpu && crate::gpu::gpu_available();
-    let max_res = if gpu_active { 4096 } else { 1024 };
+    // The CPU path handles 2048/4096 fine; the old 1024 CPU cap silently turned a 2048 request into a 1024 map.
+    let max_res = 4096;
     let res = resolution.clamp(64, max_res);
     let samples = samples.clamp(4, 64);
     let w = res as usize;
