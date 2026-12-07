@@ -584,7 +584,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                             let b_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
                             let b_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
                             if b_off.checked_add(b_len).map_or(false, |end| end <= bin.len()) {
-                                if let Ok(tex) = decode_png(&bin[b_off..b_off + b_len]) {
+                                if let Ok(tex) = decode_image_any(&bin[b_off..b_off + b_len]) {
                                     let arc = Arc::new(tex);
                                     decoded_imgs.insert(img_idx, Arc::clone(&arc));
                                     albedo_tex = Some(arc);
@@ -3632,4 +3632,23 @@ fn parse_jstr(b: &[u8], i: &mut usize) -> Result<String, String> {
         }
     }
     Err("unterminated string in GLB JSON".into())
+}
+
+/// PNG or baseline/progressive JPEG -> RGBA Texture2D.
+pub fn decode_image_any(b: &[u8]) -> Result<Texture2D, String> {
+    if b.len() > 3 && b[0] == 0xFF && b[1] == 0xD8 {
+        let mut d = jpeg_decoder::Decoder::new(b);
+        let px = d.decode().map_err(|e| format!("jpeg: {e}"))?;
+        let info = d.info().ok_or("jpeg: no info")?;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let n = (w * h) as usize;
+        let mut rgba = Vec::with_capacity(n * 4);
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => for p in px.chunks_exact(3) { rgba.extend_from_slice(&[p[0], p[1], p[2], 255]); },
+            jpeg_decoder::PixelFormat::L8 => for &l in &px { rgba.extend_from_slice(&[l, l, l, 255]); },
+            other => return Err(format!("jpeg: unsupported pixel format {other:?}")),
+        }
+        return Ok(Texture2D { width: w, height: h, rgba });
+    }
+    decode_png(b)
 }
