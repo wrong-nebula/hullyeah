@@ -3,7 +3,7 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
+    export_albedo_png, export_ao_png, export_godot_tscn,
     export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
     export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
 };
@@ -87,9 +87,10 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
             let quantize = args.and_then(|a| a.get("quantize")).and_then(|v| v.as_bool()).unwrap_or(false);
             let lower = path.to_ascii_lowercase();
             let res: Result<usize, String> = if lower.ends_with(".glb") {
-                let b = export_glb_with_options(&session.asset, hulls, quantize);
-                let n = b.len();
-                fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+                session.export_glb(hulls, quantize).and_then(|b| {
+                    let n = b.len();
+                    fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+                })
             } else if lower.ends_with(".usdz") {
                 let b = export_usdz(&session.asset, 1.0);
                 let n = b.len();

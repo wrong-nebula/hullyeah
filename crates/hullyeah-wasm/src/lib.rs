@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb, export_glb_quantized, export_godot_tscn,
+    export_albedo_png, export_ao_png, export_godot_tscn,
     export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
     export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
 };
@@ -119,8 +119,8 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
         let mut s = st.borrow_mut();
         let Some(sess) = s.sessions.get(&id) else { return s.set_err(format!("invalid session {id}")); };
         let res: Result<Vec<u8>, String> = match ext.as_str() {
-            "glb" => Ok(export_glb(&sess.asset, include_hulls != 0)),
-            "glb_q" | "glb-q" => Ok(export_glb_quantized(&sess.asset, include_hulls != 0)),
+            "glb" => sess.export_glb(include_hulls != 0, false),
+            "glb_q" | "glb-q" => sess.export_glb(include_hulls != 0, true),
             "obj" => Ok(export_obj(&sess.asset).into_bytes()),
             "stl" => Ok(export_stl_binary(&sess.asset.mesh)),
             "usda" => Ok(export_usda(&sess.asset, 1.0).into_bytes()),

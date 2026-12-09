@@ -2,14 +2,12 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process;
-use std::sync::Arc;
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
+    export_albedo_png, export_ao_png, export_godot_tscn,
     export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
     export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
 };
-use hullyeah_core::mesh::AssetState;
-use hullyeah_lang::{gbnf_grammar, scale_asset_uniform, spec_text, unit_to_meters, Session};
+use hullyeah_lang::{gbnf_grammar, spec_text, unit_to_meters, Session};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -90,9 +88,7 @@ fn run_inspect(args: &[String]) {
         process::exit(1);
     }
     if (unit_scale - 1.0).abs() > 1e-12 {
-        let mut work = (*s.asset).clone();
-        scale_asset_uniform(&mut work, unit_scale);
-        s.asset = Arc::new(work);
+        s.scale_uniform(unit_scale);
     }
     if json_mode {
         print!("{}", s.inspect_json());
@@ -197,9 +193,7 @@ fn run_eval(args: &[String]) {
             process::exit(1);
         }
         if (in_unit_scale - 1.0).abs() > 1e-12 {
-            let mut work = (*session.asset).clone();
-            scale_asset_uniform(&mut work, in_unit_scale);
-            session.asset = Arc::new(work);
+            session.scale_uniform(in_unit_scale);
         }
     }
 
@@ -249,14 +243,7 @@ fn run_eval(args: &[String]) {
         process::exit(if outcome.contract_failed { 3 } else { 1 });
     }
 
-    // 4) Prepare export state (applying optional `--out-unit` conversion cleanly on a clone)
-    let export_state: AssetState = if (out_unit_scale - 1.0).abs() > 1e-12 {
-        let mut cloned = (*session.asset).clone();
-        scale_asset_uniform(&mut cloned, out_unit_scale);
-        cloned
-    } else {
-        (*session.asset).clone()
-    };
+    session.scale_uniform(out_unit_scale);
 
     // 5) Write all requested outputs (supporting `-` for pure stdout streaming!)
     for (fmt_tag, dest) in outputs {
@@ -277,7 +264,7 @@ fn run_eval(args: &[String]) {
             fmt_tag
         };
 
-        let bytes = encode_export(&export_state, &resolved_fmt, include_hulls, ue_cm, quantize).unwrap_or_else(|e| {
+        let bytes = encode_export(&session, &resolved_fmt, include_hulls, ue_cm, quantize).unwrap_or_else(|e| {
             eprintln!("export ({resolved_fmt}) failed: {e}");
             process::exit(1);
         });
@@ -335,15 +322,16 @@ fn read_stdin_string() -> String {
 }
 
 fn encode_export(
-    asset: &AssetState,
+    session: &Session,
     fmt: &str,
     include_hulls: bool,
     ue_cm: bool,
     quantize: bool,
 ) -> Result<Vec<u8>, String> {
+    let asset = &session.asset;
     match fmt {
-        "glb" => Ok(export_glb_with_options(asset, include_hulls, quantize)),
-        "glb_q" | "glb-q" => Ok(export_glb_with_options(asset, include_hulls, true)),
+        "glb" => session.export_glb(include_hulls, quantize),
+        "glb_q" | "glb-q" => session.export_glb(include_hulls, true),
         "obj" => Ok(export_obj(asset).into_bytes()),
         "stl" => Ok(export_stl_binary(&asset.mesh)),
         "usda" => Ok(export_usda(asset, if ue_cm { 0.01 } else { 1.0 }).into_bytes()),
@@ -469,7 +457,7 @@ fn run_batch(args: &[String]) {
                         }
                     }
                     if let Some(ref dir) = out_dir {
-                        match encode_export(&sess.asset, &out_fmt, include_hulls, ue_cm, quantize) {
+                        match encode_export(&sess, &out_fmt, include_hulls, ue_cm, quantize) {
                             Ok(out_bytes) => {
                                 let out_ext = match out_fmt.as_str() {
                                     "studio" | "normal_png" | "ao_png" | "albedo_png" | "orm_png" | "zebra_png" | "zebra" => "png",

@@ -12,12 +12,9 @@ use hullyeah_core::form::{
     audit_mesh, fair_mesh, stabilize_mesh, AuditOptions, FairOptions, StabilizeOptions,
 };
 use hullyeah_core::hull::{decompose_convex_hulls, decompose_convex_hulls_per_part};
-use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_stl};
 use hullyeah_core::local::{local_remesh, LocalRemeshOptions, LocalSelection};
 use hullyeah_core::math::Vec3;
 use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
-#[cfg(not(target_arch = "wasm32"))]
-use hullyeah_core::mesh::Mesh;
 use hullyeah_core::physics::compute_physics_report;
 use hullyeah_core::quad::{quadrify_retopo, QuadOptions};
 use hullyeah_core::remesh::remesh_isotropic;
@@ -28,6 +25,9 @@ use hullyeah_core::repair::{
 };
 use hullyeah_core::uv::unwrap_and_pack_uvs;
 use hullyeah_core::voxel::voxel_remesh;
+
+mod scene_asset;
+use scene_asset::{SceneGroup, Snapshot};
 
 const MAX_HISTORY: usize = 64;
 
@@ -101,8 +101,9 @@ pub fn scale_asset_uniform(asset: &mut AssetState, s: f64) {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub asset: Arc<AssetState>,
-    history: VecDeque<Arc<AssetState>>,
-    checkpoints: BTreeMap<String, Arc<AssetState>>,
+    scenes: Option<Arc<SceneGroup>>,
+    history: VecDeque<Snapshot>,
+    checkpoints: BTreeMap<String, Snapshot>,
 }
 
 impl Default for Session {
@@ -115,12 +116,22 @@ impl Session {
     pub fn new() -> Self {
         Self {
             asset: Arc::new(AssetState::new()),
+            scenes: None,
             history: VecDeque::new(),
             checkpoints: BTreeMap::new(),
         }
     }
 
-    fn push_history(&mut self, snap: Arc<AssetState>) {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { asset: Arc::clone(&self.asset), scenes: self.scenes.clone() }
+    }
+
+    fn install(&mut self, snapshot: Snapshot) {
+        self.asset = snapshot.asset;
+        self.scenes = snapshot.scenes;
+    }
+
+    fn push_history(&mut self, snap: Snapshot) {
         if self.history.len() >= MAX_HISTORY {
             self.history.pop_front();
         }
@@ -128,45 +139,15 @@ impl Session {
     }
 
     pub fn load_bytes(&mut self, name: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
-        let norm_ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        let resolved = if norm_ext.is_empty() || norm_ext == "auto" {
-            detect_mesh_format(bytes)
-                .ok_or_else(|| "could not auto-detect mesh format from bytes (pass --in-fmt glb|obj|stl)".to_string())?
-                .to_string()
-        } else {
-            norm_ext
-        };
-        let m = match resolved.as_str() {
-            "glb" => parse_glb(bytes, name)?,
-            "stl" => parse_stl(bytes, name)?,
-            "obj" => {
-                let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in OBJ")?;
-                parse_obj(s, name)?
-            }
-            other => return Err(format!("unsupported input mesh format '{other}' (use .glb, .obj, or .stl)")),
-        };
-        let prev = Arc::clone(&self.asset);
-        self.push_history(prev);
-        self.asset = Arc::new(AssetState {
-            mesh: m,
-            high_mesh: None,
-            lods: Arc::new(Vec::new()),
-            hull_report: None,
-            uv_report: None,
-            bake_report: None,
-            physics_report: None,
-            quad_report: None,
-            local_report: None,
-            audit_report: None,
-            fair_report: None,
-            stabilize_report: None,
-        });
+        let next = Snapshot::load(name, ext, bytes)?;
+        self.push_history(self.snapshot());
+        self.install(next);
         Ok(self.inspect())
     }
 
     /// O(1) copy-on-write checkpoint (Arc pointer clone).
     pub fn checkpoint(&mut self, tag: &str) {
-        self.checkpoints.insert(tag.to_string(), Arc::clone(&self.asset));
+        self.checkpoints.insert(tag.to_string(), self.snapshot());
     }
 
     /// O(1) copy-on-write rollback to a named checkpoint.
@@ -176,23 +157,34 @@ impl Session {
             .get(tag)
             .cloned()
             .ok_or_else(|| format!("unknown checkpoint '{tag}'"))?;
-        let prev = Arc::clone(&self.asset);
-        self.push_history(prev);
-        self.asset = snap;
+        self.push_history(self.snapshot());
+        self.install(snap);
         Ok(())
     }
 
     /// O(1) copy-on-write undo of the previous mutation.
     pub fn undo(&mut self) -> Result<(), String> {
         let prev = self.history.pop_back().ok_or_else(|| "nothing to undo".to_string())?;
-        self.asset = prev;
+        self.install(prev);
         Ok(())
     }
 
     pub fn reset(&mut self) {
-        let prev = Arc::clone(&self.asset);
-        self.push_history(prev);
+        self.push_history(self.snapshot());
         self.asset = Arc::new(AssetState::new());
+        self.scenes = None;
+    }
+
+    /// Encode every original GLB scene in its source order, with the original default.
+    pub fn export_glb(&self, hulls: bool, quantize: bool) -> Result<Vec<u8>, String> {
+        self.snapshot().export_glb(hulls, quantize)
+    }
+
+    pub fn scale_uniform(&mut self, factor: f64) {
+        if (factor - 1.0).abs() < 1e-12 || !factor.is_finite() || factor <= 0.0 { return; }
+        let mut work = self.snapshot();
+        work.visit_mut(|asset| { scale_asset_uniform(asset, factor); Ok(()) }).expect("uniform scaling is infallible");
+        self.install(work);
     }
 
     pub fn inspect(&self) -> String {
@@ -208,8 +200,8 @@ impl Session {
     pub fn eval(&mut self, script: &str, strict: bool) -> EvalOutcome {
         let t0 = start_timer();
         let prev_tris = self.asset.mesh.tris.len();
-        let snapshot = Arc::clone(&self.asset);
-        let mut work = (*self.asset).clone();
+        let snapshot = self.snapshot();
+        let mut work = snapshot.clone();
         let mut errors: Vec<String> = Vec::new();
         let mut asserts: Vec<String> = Vec::new();
         let mut contract_failed = false;
@@ -228,24 +220,24 @@ impl Session {
         }
 
         // Compute MeshStats ONCE and reuse across asserts, text summary, and JSON summary!
-        let st = work.mesh.stats();
-        if errors.is_empty() {
-            for expr in &asserts {
-                if let Err(msg) = check_assert(&mut work, &st, expr) {
-                    contract_failed = true;
-                    errors.push(msg);
-                }
-            }
+        let st = work.asset.mesh.stats();
+        let operation_failed = !errors.is_empty();
+        if !operation_failed {
+            errors = work.check_contracts(&st, &asserts);
+            contract_failed = !errors.is_empty();
         }
 
         let ok = errors.is_empty();
         let ms = elapsed_ms(t0);
         // Report candidate `work` telemetry even on strict rollback so agents can diagnose contract failures!
-        let summary = format_summary_with_stats(ok, ms, &work, &st, prev_tris, &errors);
-        let json = format_summary_json_with_stats(ok, ms, &work, &st, &errors);
-        if ok || !strict {
+        let summary = format_summary_with_stats(ok, ms, &work.asset, &st, prev_tris, &errors);
+        let json = format_summary_json_with_stats(ok, ms, &work.asset, &st, &errors);
+        // A stage may have succeeded on earlier scenes before another scene failed.
+        // Never publish such a partial document, even in lenient mode.
+        let partial_scene_edit = operation_failed && work.has_siblings();
+        if ok || (!strict && !partial_scene_edit) {
             self.push_history(snapshot);
-            self.asset = Arc::new(work);
+            self.install(work);
         }
         EvalOutcome { ok, contract_failed, elapsed_ms: ms, summary, json, errors }
     }
@@ -799,7 +791,7 @@ fn parse_assert_clause(s: &str) -> Option<String> {
     if expr.is_empty() { None } else { Some(expr.to_string()) }
 }
 
-fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> Result<(), String> {
+fn exec_pipe(work: &mut Snapshot, stmt: &str, asserts: &mut Vec<String>) -> Result<(), String> {
     let (lhs_name, rhs) = if let Some((l, r)) = split_assign(stmt) {
         (Some(l.trim().to_string()), r.trim())
     } else {
@@ -827,60 +819,32 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let scale = opt_f64(&call, "scale")?.unwrap_or(1.0);
                 let mut m = generate_scan_fixture(&kind, subdiv, noise, holes, floaters, flip, scale)?;
                 if let Some(ref n) = lhs_name { m.name = n.clone(); }
-                *asset = AssetState {
-                    mesh: m,
-                    high_mesh: None,
-                    lods: Arc::new(Vec::new()),
-                    hull_report: None,
-                    uv_report: None,
-                    bake_report: None,
-                    physics_report: None,
-                    quad_report: None,
-                    local_report: None,
-                    audit_report: None,
-                    fair_report: None,
-                    stabilize_report: None,
-                };
+                *work = Snapshot::single(m);
             }
-            "load" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let path = get_str(&call, 0, "path")?;
-                    let bytes = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-                    let ext = path.rsplit('.').next().unwrap_or("");
-                    let name = lhs_name.clone().unwrap_or_else(|| {
-                        path.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset").to_string()
-                    });
-                    let m: Mesh = match ext.to_ascii_lowercase().as_str() {
-                        "glb" => parse_glb(&bytes, name)?,
-                        "stl" => parse_stl(&bytes, name)?,
-                        "obj" => {
-                            let s = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8 OBJ")?;
-                            parse_obj(s, name)?
-                        }
-                        other => return Err(format!("unsupported format '{other}'")),
-                    };
-                    *asset = AssetState {
-                        mesh: m,
-                        high_mesh: None,
-                        lods: Arc::new(Vec::new()),
-                        hull_report: None,
-                        uv_report: None,
-                        bake_report: None,
-                        physics_report: None,
-                        quad_report: None,
-                        local_report: None,
-                        audit_report: None,
-                        fair_report: None,
-                        stabilize_report: None,
-                    };
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = call;
-                    return Err("load(path) requires native filesystem; in WASM pass bytes via loadMesh()".into());
-                }
-            }
+            "load" => { *work = load_path(&call, lhs_name.as_deref())?; }
+            _ => work.visit_mut(|asset| condition(asset, &call))?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_path(call: &Call, name: Option<&str>) -> Result<Snapshot, String> {
+    let path = get_str(call, 0, "path")?;
+    let bytes = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    let path = std::path::Path::new(&path);
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let name = name.or_else(|| path.file_stem().and_then(|s| s.to_str())).unwrap_or("asset");
+    Snapshot::load(name, ext, &bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_path(_: &Call, _: Option<&str>) -> Result<Snapshot, String> {
+    Err("load(path) requires native filesystem; in WASM pass bytes via loadMesh()".into())
+}
+
+fn condition(asset: &mut AssetState, call: &Call) -> Result<(), String> {
+        match call.name.as_str() {
             "weld" => {
                 let eps = opt_f64_pos(&call, 0, "eps")?.unwrap_or(1e-4);
                 let preserve = opt_bool(&call, "preserve_parts")?
@@ -1363,7 +1327,6 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
             }
             other => return Err(format!("unknown operation '{other}'")),
         }
-    }
     Ok(())
 }
 
