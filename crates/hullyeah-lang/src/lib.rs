@@ -15,9 +15,7 @@ use hullyeah_core::hull::{decompose_convex_hulls, decompose_convex_hulls_per_par
 use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_stl};
 use hullyeah_core::local::{local_remesh, LocalRemeshOptions, LocalSelection};
 use hullyeah_core::math::Vec3;
-use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
-#[cfg(not(target_arch = "wasm32"))]
-use hullyeah_core::mesh::Mesh;
+use hullyeah_core::mesh::{generate_scan_fixture, AssetState, Mesh, MeshStats};
 use hullyeah_core::physics::compute_physics_report;
 use hullyeah_core::quad::{quadrify_retopo, QuadOptions};
 use hullyeah_core::remesh::remesh_isotropic;
@@ -843,43 +841,35 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 };
             }
             "load" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let path = get_str(&call, 0, "path")?;
-                    let bytes = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-                    let ext = path.rsplit('.').next().unwrap_or("");
-                    let name = lhs_name.clone().unwrap_or_else(|| {
-                        path.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset").to_string()
-                    });
-                    let m: Mesh = match ext.to_ascii_lowercase().as_str() {
-                        "glb" => parse_glb(&bytes, name)?,
-                        "stl" => parse_stl(&bytes, name)?,
-                        "obj" => {
-                            let s = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8 OBJ")?;
-                            parse_obj(s, name)?
-                        }
-                        other => return Err(format!("unsupported format '{other}'")),
-                    };
-                    *asset = AssetState {
-                        mesh: m,
-                        high_mesh: None,
-                        lods: Arc::new(Vec::new()),
-                        hull_report: None,
-                        uv_report: None,
-                        bake_report: None,
-                        physics_report: None,
-                        quad_report: None,
-                        local_report: None,
-                        audit_report: None,
-                        fair_report: None,
-                        stabilize_report: None,
-                    };
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = call;
-                    return Err("load(path) requires native filesystem; in WASM pass bytes via loadMesh()".into());
-                }
+                let path = get_str(&call, 0, "path")?;
+                let bytes = read_file_bytes(&path)?;
+                let ext = path.rsplit('.').next().unwrap_or("");
+                let name = lhs_name.clone().unwrap_or_else(|| {
+                    path.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset").to_string()
+                });
+                let m: Mesh = match ext.to_ascii_lowercase().as_str() {
+                    "glb" => parse_glb(&bytes, name)?,
+                    "stl" => parse_stl(&bytes, name)?,
+                    "obj" => {
+                        let s = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8 OBJ")?;
+                        parse_obj(s, name)?
+                    }
+                    other => return Err(format!("unsupported format '{other}'")),
+                };
+                *asset = AssetState {
+                    mesh: m,
+                    high_mesh: None,
+                    lods: Arc::new(Vec::new()),
+                    hull_report: None,
+                    uv_report: None,
+                    bake_report: None,
+                    physics_report: None,
+                    quad_report: None,
+                    local_report: None,
+                    audit_report: None,
+                    fair_report: None,
+                    stabilize_report: None,
+                };
             }
             "weld" => {
                 let eps = opt_f64_pos(&call, 0, "eps")?.unwrap_or(1e-4);
@@ -1522,8 +1512,8 @@ pub fn gbnf_grammar() -> &'static str {
 stmt        ::= assert-stmt | assign-stmt | pipe-expr
 assert-expr ::= "watertight" | "grounded" | "stable" | ident ws ("<=" | ">=" | "==" | "<" | ">") ws number
 assert-stmt ::= "assert" (ws assert-expr | "(" ws assert-expr ws ")")
-assign-stmt ::= ident ws "=" ws pipe-expr
-pipe-expr   ::= stage (ws "|" ws stage)*
+assign-stmt ::= ident ws "=" sp pipe-expr
+pipe-expr   ::= ("|" sp)? stage (sp "|" sp stage)*
 stage       ::= assert-stmt | call
 call        ::= ident "(" ws arg-list? ws ")"
 arg-list    ::= arg (ws "," ws arg)*
@@ -1533,8 +1523,52 @@ number      ::= "-"? [0-9]+ ("." [0-9]+)? ("e" "-"? [0-9]+)?
 string      ::= "\"" [^"\n]* "\""
 ident       ::= [a-zA-Z_][a-zA-Z0-9_]*
 ws          ::= [ \t]*
+sp          ::= [ \t\r\n]*
 nl          ::= ("\r"? "\n" ws)+
 "#
+}
+
+fn read_file_bytes(path: &str) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_host_read_file(path)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_host_read_file(path: &str) -> Result<Vec<u8>, String> {
+    extern "C" {
+        fn hullyeah_host_fs_read(
+            path_ptr: *const u8,
+            path_len: usize,
+            out_ptr: *mut u32,
+            out_len: *mut u32,
+        ) -> i32;
+        fn hullyeah_host_fs_free(ptr: *mut u8, len: usize);
+    }
+    let mut out_ptr: u32 = 0;
+    let mut out_len: u32 = 0;
+    let rc = unsafe {
+        hullyeah_host_fs_read(path.as_ptr(), path.len(), &mut out_ptr, &mut out_len)
+    };
+    if rc != 0 {
+        return Err(format!(
+            "failed to read '{path}': host filesystem unavailable or path not found"
+        ));
+    }
+    let bytes = if out_ptr == 0 || out_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize).to_vec() }
+    };
+    if out_ptr != 0 {
+        unsafe { hullyeah_host_fs_free(out_ptr as *mut u8, out_len as usize) };
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1725,5 +1759,13 @@ assert tris <= 5
         assert!(ft.ok, "fair/stabilize/audit DSL pipeline failed:\n{}", ft.summary);
         assert!(ft.summary.contains("fair: iters=") && ft.summary.contains("stabilize: margin=") && ft.summary.contains("audit: islands=1"));
         assert!(ft.json.contains("\"fair\":") && ft.json.contains("\"stabilize\":") && ft.json.contains("\"audit\":"));
+    }
+
+    #[test]
+    fn gbnf_grammar_allows_multiline_pipe_whitespace() {
+        let g = gbnf_grammar();
+        assert!(g.contains("sp          ::= [ \\t\\r\\n]*"), "GBNF must treat newlines as pipe whitespace:\n{g}");
+        assert!(g.contains(r#"pipe-expr   ::= ("|" sp)? stage (sp "|" sp stage)*"#), "{g}");
+        assert_eq!(g, include_str!("../../../grammar/hullyeah_pipe.gbnf"));
     }
 }

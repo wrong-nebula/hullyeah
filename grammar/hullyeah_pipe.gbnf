@@ -1,9 +1,9 @@
 root        ::= (ws stmt nl)+
 stmt        ::= assert-stmt | assign-stmt | pipe-expr
-assert-expr ::= "watertight" | "grounded" | ident ws ("<=" | ">=" | "==" | "<" | ">") ws number
+assert-expr ::= "watertight" | "grounded" | "stable" | ident ws ("<=" | ">=" | "==" | "<" | ">") ws number
 assert-stmt ::= "assert" (ws assert-expr | "(" ws assert-expr ws ")")
-assign-stmt ::= ident ws "=" ws pipe-expr
-pipe-expr   ::= stage (ws "|" ws stage)*
+assign-stmt ::= ident ws "=" sp pipe-expr
+pipe-expr   ::= ("|" sp)? stage (sp "|" sp stage)*
 stage       ::= assert-stmt | call
 call        ::= ident "(" ws arg-list? ws ")"
 arg-list    ::= arg (ws "," ws arg)*
@@ -13,4 +13,5 @@ number      ::= "-"? [0-9]+ ("." [0-9]+)? ("e" "-"? [0-9]+)?
 string      ::= "\"" [^"\n]* "\""
 ident       ::= [a-zA-Z_][a-zA-Z0-9_]*
 ws          ::= [ \t]*
+sp          ::= [ \t\r\n]*
 nl          ::= ("\r"? "\n" ws)+

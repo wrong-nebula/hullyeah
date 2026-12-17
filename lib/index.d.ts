@@ -21,8 +21,13 @@ export interface HullyeahEngine {
   createSession(): HullyeahSession;
 }
 
+export function hullyeahWasmImports(
+  readFile: ((path: string) => Uint8Array | Buffer | null) | null,
+  getInstance: () => WebAssembly.Instance
+): { env: Record<string, Function> };
 export function loadHullyeah(
-  wasmSource: WebAssembly.Module | ArrayBuffer | Uint8Array | Response
+  wasmSource: WebAssembly.Module | ArrayBuffer | Uint8Array | Response,
+  opts?: { readFile?: (path: string) => Uint8Array | Buffer | null }
 ): Promise<HullyeahEngine>;
 export function getHullyeah(): Promise<HullyeahEngine>;
 export function evalPipe(code: string, opts?: { strict?: boolean }): Promise<EvalResult>;

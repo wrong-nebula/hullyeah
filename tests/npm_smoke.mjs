@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { evalPipe, exportAsset, getHullyeah } from "../lib/index.mjs";
+import { fileURLToPath } from "node:url";
+import { evalPipe, exportAsset, getHullyeah, loadHullyeah } from "../lib/index.mjs";
 
 const script = `
 statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip=0.2, scale=100)
@@ -155,6 +156,24 @@ assert.deepEqual([...zebraBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
 const s = engine.createSession();
 const loaded = s.loadMesh("reloaded", "glb", glbBytes);
 assert.equal(loaded.ok, true, `WASM loadMesh(.glb) failed: ${loaded.text}`);
+
+const tmpGlb = resolve("tmp_inpipe_load.glb");
+writeFileSync(tmpGlb, glbBytes);
+try {
+  const inPipe = await evalPipe(
+    `reloaded = load(${JSON.stringify(tmpGlb)})
+  | weld(eps=1e-4)
+  | fix_normals()
+assert watertight
+`,
+    { strict: true }
+  );
+  assert.equal(inPipe.ok, true, `in-pipe WASM load() failed:\n${inPipe.text}`);
+  assert.ok(inPipe.text.includes("WT=ok"), inPipe.text);
+} finally {
+  try { unlinkSync(tmpGlb); } catch { /* ignore */ }
+}
+
 assert.equal(s.tx("checkpoint", "snap1").ok, true);
 const rDec = s.eval("| decimate(tris=80)", { strict: true });
 assert.equal(rDec.ok, true);
@@ -191,6 +210,26 @@ function runMcpScript(cmd, args) {
   });
   assert.equal(proc.status, 0, `${cmd} failed: ${proc.stderr}`);
   return proc.stdout.trim().split("\n").map((l) => JSON.parse(l));
+}
+
+{
+  const wasmPath = fileURLToPath(new URL("../wasm/hullyeah.wasm", import.meta.url));
+  const wasmBytes = readFileSync(wasmPath);
+  assert.throws(
+    () => new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}),
+    /import/i,
+    "raw wasm must not instantiate with empty imports (host FS is required)"
+  );
+  const noFs = await loadHullyeah(wasmBytes);
+  const noFsSess = noFs.createSession();
+  const rockNoFs = noFsSess.eval(
+    'a = scan_fixture("rock", subdiv=4) | weld() | fix_normals() | normalize(height=1.0)\nassert watertight\n',
+    { strict: true }
+  );
+  assert.equal(rockNoFs.ok, true, `stubs must still eval scan_fixture:\n${rockNoFs.text}`);
+  const loadNoFs = noFsSess.eval('x = load("missing.glb")\n', { strict: true });
+  assert.equal(loadNoFs.ok, false, "in-pipe load() without readFile must fail");
+  noFsSess.free();
 }
 
 const wasmMcpRes = runMcpScript(process.execPath, [resolve("bin/hullyeah-mcp.mjs")]);

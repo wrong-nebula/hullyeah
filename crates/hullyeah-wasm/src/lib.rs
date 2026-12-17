@@ -1,4 +1,7 @@
-//! Zero-import WebAssembly C-ABI bridge for `hullyeah` (Node, Deno, Bun, Workers, browsers).
+//! WebAssembly C-ABI bridge for `hullyeah` (Node, Deno, Bun, Workers, browsers).
+//!
+//! Instantiation requires `env.hullyeah_host_fs_read` / `hullyeah_host_fs_free`
+//! (in-pipe `load()`). `lib/edge.mjs` `loadHullyeah()` always supplies stubs.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

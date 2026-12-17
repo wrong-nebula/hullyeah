@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const engine = await getHullyeah();
 
 if (!args.length || args[0] === "-h" || args[0] === "--help") {
-  console.log("hullyeah-3d v0.4 (WASM) — usage: hullyeah-3d spec [--gbnf] | inspect <mesh.glb|obj|stl> | eval [--strict|--no-strict] [--quantize] [--load mesh.glb] [--out file.glb] [--usdz file.usdz] [--obj file.obj] [--stl file.stl] [--usda file.usda] [--tscn file.tscn] [--draw file.svg] [--render file.png] [--zebra file.png] [--normal-map file.png] [--ao-map file.png] [--orm-map file.png] [--albedo-map file.png] [script.hull]");
+  console.log("hullyeah-3d v0.4.1 (WASM) — usage: hullyeah-3d spec [--gbnf] | inspect <mesh.glb|obj|stl> | eval [--strict|--no-strict] [--quantize] [--load mesh.glb] [--out file.glb] [--usdz file.usdz] [--obj file.obj] [--stl file.stl] [--usda file.usda] [--tscn file.tscn] [--draw file.svg] [--render file.png] [--zebra file.png] [--normal-map file.png] [--ao-map file.png] [--orm-map file.png] [--albedo-map file.png] [script.hull]");
   process.exit(0);
 }
 
