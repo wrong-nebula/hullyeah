@@ -2,9 +2,22 @@ use std::collections::{HashMap, VecDeque};
 use crate::math::{Vec2, Vec3};
 use crate::mesh::{Mesh, UvReport};
 use crate::uv_policy::{
-    extract_edge_seam_features, extract_mesh_uv_features, score_edge_seam, score_uv_configs,
+    extract_edge_seam_features, ordered_mesh_uv_features, score_edge_seam, score_uv_configs,
     PackRule, UvConfig, UV_CONFIGS,
 };
+
+#[test]
+fn uv_pack_repeats_across_fresh_edge_maps() {
+    let mut mesh = crate::mesh::generate_scan_fixture("statue", 3, 0.0, 0, 0, 0.0, 1.0).unwrap();
+    unwrap_and_pack_uvs(&mut mesh, 45.0, 0.01);
+    let expected = mesh.uvs.clone();
+    assert_eq!(expected.len(), mesh.tris.len());
+    for _ in 0..8 {
+        mesh.uvs.clear();
+        unwrap_and_pack_uvs(&mut mesh, 45.0, 0.01);
+        assert!(mesh.uvs == expected, "identical mesh produced different corner UVs");
+    }
+}
 
 struct Chart {
     tris: Vec<usize>,
@@ -45,7 +58,8 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
     let areas: Vec<f64> = mesh.tris.iter().map(|&t| mesh.tri_area(t).max(1e-9)).collect();
     let edge_tris = build_edge_tris(mesh);
 
-    let m_feat = extract_mesh_uv_features(mesh, &normals, &areas, &edge_tris, max_angle_deg, margin);
+    let edges = ordered_edges(&edge_tris);
+    let m_feat = ordered_mesh_uv_features(mesh, &normals, &areas, &edges, max_angle_deg, margin);
     let scores = score_uv_configs(&m_feat);
     let mut order: Vec<usize> = (0..UV_CONFIGS.len()).collect();
     order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -60,7 +74,7 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
             mesh,
             &normals,
             &areas,
-            &edge_tris,
+            &edges,
             max_angle_deg,
             margin,
             UV_CONFIGS[ci],
@@ -95,7 +109,7 @@ pub fn unwrap_with_config(
     let normals: Vec<Vec3> = mesh.tris.iter().map(|&t| mesh.tri_normal(t)).collect();
     let areas: Vec<f64> = mesh.tris.iter().map(|&t| mesh.tri_area(t).max(1e-9)).collect();
     let edge_tris = build_edge_tris(mesh);
-    unwrap_with_precomputed(mesh, &normals, &areas, &edge_tris, max_angle_deg, margin, cfg)
+    unwrap_with_precomputed(mesh, &normals, &areas, &ordered_edges(&edge_tris), max_angle_deg, margin, cfg)
 }
 
 pub fn build_edge_tris(mesh: &Mesh) -> HashMap<(usize, usize), Vec<usize>> {
@@ -109,11 +123,20 @@ pub fn build_edge_tris(mesh: &Mesh) -> HashMap<(usize, usize), Vec<usize>> {
     edge_tris
 }
 
+pub(crate) type UvEdge<'a> = (&'a (usize, usize), &'a Vec<usize>);
+
+pub(crate) fn ordered_edges(edge_tris: &HashMap<(usize, usize), Vec<usize>>) -> Vec<UvEdge<'_>> {
+    // Both floating-point feature sums and chart growth depend on edge order.
+    let mut edges: Vec<_> = edge_tris.iter().collect();
+    edges.sort_unstable_by_key(|&(key, _)| *key);
+    edges
+}
+
 fn unwrap_with_precomputed(
     mesh: &Mesh,
     normals: &[Vec3],
     areas: &[f64],
-    edge_tris: &HashMap<(usize, usize), Vec<usize>>,
+    edges: &[UvEdge<'_>],
     max_angle_deg: f64,
     margin: f64,
     cfg: UvConfig,
@@ -133,7 +156,7 @@ fn unwrap_with_precomputed(
         let mut v_deg = vec![0usize; mesh.verts.len()];
         let mut edge_len_sum = 0.0;
         let mut edge_len_cnt = 0usize;
-        for &(u, v) in edge_tris.keys() {
+        for &(&(u, v), _) in edges {
             v_deg[u] += 1;
             v_deg[v] += 1;
             edge_len_sum += (mesh.verts[v] - mesh.verts[u]).len();
@@ -142,7 +165,7 @@ fn unwrap_with_precomputed(
         let mean_e = edge_len_sum / edge_len_cnt.max(1) as f64;
         let bb = mesh.aabb();
         let bb_sz = bb.size();
-        for (&(u, v), ts) in edge_tris {
+        for &(&(u, v), ts) in edges {
             if ts.len() == 2 {
                 if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
                     || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])
@@ -158,7 +181,7 @@ fn unwrap_with_precomputed(
             }
         }
     } else {
-        for ts in edge_tris.values() {
+        for &(_, ts) in edges {
             if ts.len() == 2 {
                 if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
                     || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])

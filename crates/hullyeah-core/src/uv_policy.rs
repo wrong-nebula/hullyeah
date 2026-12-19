@@ -80,6 +80,18 @@ pub fn extract_mesh_uv_features(
     max_angle_deg: f64,
     margin: f64,
 ) -> [f64; MESH_FEATURES] {
+    let edges = crate::uv::ordered_edges(edge_tris);
+    ordered_mesh_uv_features(mesh, normals, areas, &edges, max_angle_deg, margin)
+}
+
+pub(crate) fn ordered_mesh_uv_features(
+    mesh: &Mesh,
+    normals: &[Vec3],
+    areas: &[f64],
+    edges: &[crate::uv::UvEdge<'_>],
+    max_angle_deg: f64,
+    margin: f64,
+) -> [f64; MESH_FEATURES] {
     let n = mesh.tris.len().max(1);
     let total_area: f64 = areas.iter().sum::<f64>().max(1e-9);
     let mean_area = total_area / n as f64;
@@ -99,7 +111,7 @@ pub fn extract_mesh_uv_features(
     let mut bins = [0.0_f64; 5]; // <10°, 10-30°, 30-55°, 55-82°, >=82°
     let mut edge_cnt = 0.0_f64;
     let mut dihed_sum = 0.0_f64;
-    for ts in edge_tris.values() {
+    for &(_, ts) in edges {
         if ts.len() == 2 {
             let dot = normals[ts[0]].dot(normals[ts[1]]).clamp(-1.0, 1.0);
             let deg = dot.acos().to_degrees();
@@ -133,7 +145,7 @@ pub fn extract_mesh_uv_features(
     let bbox_area = (2.0 * (sz.x * sz.y + sz.y * sz.z + sz.z * sz.x)).max(1e-6);
     let area_vs_bbox = (total_area / bbox_area).clamp(0.0, 4.0) * 0.25;
 
-    let euler = mesh.verts.len() as f64 - edge_tris.len() as f64 + mesh.tris.len() as f64;
+    let euler = mesh.verts.len() as f64 - edges.len() as f64 + mesh.tris.len() as f64;
     let genus_proxy = (((2.0 - euler) * 0.5).max(0.0) / 8.0).clamp(0.0, 1.0);
     let log_tris = ((n as f64).ln() / 10.0).clamp(0.0, 1.0);
 
