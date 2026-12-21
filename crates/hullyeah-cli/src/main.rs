@@ -1,15 +1,16 @@
+use hullyeah_core::io::{
+    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
+    export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_ply,
+    export_stl_binary, export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz,
+    export_zebra_png,
+};
+use hullyeah_core::mesh::AssetState;
+use hullyeah_lang::{gbnf_grammar, scale_asset_uniform, spec_text, unit_to_meters, Session};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process;
 use std::sync::Arc;
-use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb_with_options, export_godot_tscn,
-    export_mujoco_mjcf, export_normal_png, export_obj, export_orm_png, export_stl_binary,
-    export_studio_png, export_svg_sheet, export_urdf, export_usda, export_usdz, export_zebra_png,
-};
-use hullyeah_core::mesh::AssetState;
-use hullyeah_lang::{gbnf_grammar, scale_asset_uniform, spec_text, unit_to_meters, Session};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -157,20 +158,41 @@ fn run_eval(args: &[String]) {
                 outputs.push(("auto".to_string(), p));
             }
             "--glb" => outputs.push(("glb".to_string(), require_arg(args, &mut i, "--glb"))),
+            "--ply" => outputs.push(("ply".to_string(), require_arg(args, &mut i, "--ply"))),
             "--obj" => outputs.push(("obj".to_string(), require_arg(args, &mut i, "--obj"))),
             "--stl" => outputs.push(("stl".to_string(), require_arg(args, &mut i, "--stl"))),
             "--usda" => outputs.push(("usda".to_string(), require_arg(args, &mut i, "--usda"))),
             "--usdz" => outputs.push(("usdz".to_string(), require_arg(args, &mut i, "--usdz"))),
             "--tscn" => outputs.push(("tscn".to_string(), require_arg(args, &mut i, "--tscn"))),
-            "--mjcf" | "--xml" => outputs.push(("mjcf".to_string(), require_arg(args, &mut i, "--mjcf"))),
+            "--mjcf" | "--xml" => {
+                outputs.push(("mjcf".to_string(), require_arg(args, &mut i, "--mjcf")))
+            }
             "--urdf" => outputs.push(("urdf".to_string(), require_arg(args, &mut i, "--urdf"))),
-            "--render" | "--png" => outputs.push(("png".to_string(), require_arg(args, &mut i, "--png"))),
-            "--zebra" => outputs.push(("zebra_png".to_string(), require_arg(args, &mut i, "--zebra"))),
-            "--draw" | "--svg" => outputs.push(("svg".to_string(), require_arg(args, &mut i, "--svg"))),
-            "--normal-map" => outputs.push(("normal_png".to_string(), require_arg(args, &mut i, "--normal-map"))),
-            "--ao-map" => outputs.push(("ao_png".to_string(), require_arg(args, &mut i, "--ao-map"))),
-            "--albedo-map" => outputs.push(("albedo_png".to_string(), require_arg(args, &mut i, "--albedo-map"))),
-            "--orm-map" => outputs.push(("orm_png".to_string(), require_arg(args, &mut i, "--orm-map"))),
+            "--render" | "--png" => {
+                outputs.push(("png".to_string(), require_arg(args, &mut i, "--png")))
+            }
+            "--zebra" => outputs.push((
+                "zebra_png".to_string(),
+                require_arg(args, &mut i, "--zebra"),
+            )),
+            "--draw" | "--svg" => {
+                outputs.push(("svg".to_string(), require_arg(args, &mut i, "--svg")))
+            }
+            "--normal-map" => outputs.push((
+                "normal_png".to_string(),
+                require_arg(args, &mut i, "--normal-map"),
+            )),
+            "--ao-map" => {
+                outputs.push(("ao_png".to_string(), require_arg(args, &mut i, "--ao-map")))
+            }
+            "--albedo-map" => outputs.push((
+                "albedo_png".to_string(),
+                require_arg(args, &mut i, "--albedo-map"),
+            )),
+            "--orm-map" => outputs.push((
+                "orm_png".to_string(),
+                require_arg(args, &mut i, "--orm-map"),
+            )),
             "-" => script_path = Some("-".to_string()),
             other if !other.starts_with('-') => script_path = Some(other.to_string()),
             other => {
@@ -237,7 +259,11 @@ fn run_eval(args: &[String]) {
     let outcome = session.eval(&script, strict);
 
     if !quiet {
-        let msg = if json_mode { &outcome.json } else { &outcome.summary };
+        let msg = if json_mode {
+            &outcome.json
+        } else {
+            &outcome.summary
+        };
         if streams_stdout {
             eprint!("{msg}");
         } else {
@@ -267,20 +293,29 @@ fn run_eval(args: &[String]) {
                     .unwrap_or_else(|| "glb".to_string())
                     .to_ascii_lowercase()
             } else {
-                let ext = dest.rsplit('.').next().unwrap_or("glb").to_ascii_lowercase();
+                let ext = dest
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("glb")
+                    .to_ascii_lowercase();
                 match ext.as_str() {
-                    "glb" | "obj" | "stl" | "usda" | "usdz" | "tscn" | "mjcf" | "xml" | "urdf" | "svg" | "png" => ext,
-                    _ => out_fmt_override.clone().unwrap_or_else(|| "glb".to_string()).to_ascii_lowercase(),
+                    "glb" | "ply" | "obj" | "stl" | "usda" | "usdz" | "tscn" | "mjcf" | "xml"
+                    | "urdf" | "svg" | "png" => ext,
+                    _ => out_fmt_override
+                        .clone()
+                        .unwrap_or_else(|| "glb".to_string())
+                        .to_ascii_lowercase(),
                 }
             }
         } else {
             fmt_tag
         };
 
-        let bytes = encode_export(&export_state, &resolved_fmt, include_hulls, ue_cm, quantize).unwrap_or_else(|e| {
-            eprintln!("export ({resolved_fmt}) failed: {e}");
-            process::exit(1);
-        });
+        let bytes = encode_export(&export_state, &resolved_fmt, include_hulls, ue_cm, quantize)
+            .unwrap_or_else(|e| {
+                eprintln!("export ({resolved_fmt}) failed: {e}");
+                process::exit(1);
+            });
 
         if dest == "-" {
             let stdout = io::stdout();
@@ -344,6 +379,7 @@ fn encode_export(
     match fmt {
         "glb" => Ok(export_glb_with_options(asset, include_hulls, quantize)),
         "glb_q" | "glb-q" => Ok(export_glb_with_options(asset, include_hulls, true)),
+        "ply" => Ok(export_ply(asset).into_bytes()),
         "obj" => Ok(export_obj(asset).into_bytes()),
         "stl" => Ok(export_stl_binary(&asset.mesh)),
         "usda" => Ok(export_usda(asset, if ue_cm { 0.01 } else { 1.0 }).into_bytes()),
@@ -376,7 +412,9 @@ fn run_batch(args: &[String]) {
     let mut quantize = false;
     let mut out_dir: Option<String> = None;
     let mut out_fmt = "glb".to_string();
-    let mut jobs: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut jobs: usize = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let mut inline_chunks: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
 
@@ -390,7 +428,9 @@ fn run_batch(args: &[String]) {
             "--no-hulls" => include_hulls = false,
             "--quantize" | "-Q" => quantize = true,
             "--out-dir" | "-o" => out_dir = Some(require_arg(args, &mut i, "--out-dir")),
-            "--out-fmt" | "--fmt" => out_fmt = require_arg(args, &mut i, "--out-fmt").to_ascii_lowercase(),
+            "--out-fmt" | "--fmt" => {
+                out_fmt = require_arg(args, &mut i, "--out-fmt").to_ascii_lowercase()
+            }
             "--jobs" | "-j" => {
                 let raw = require_arg(args, &mut i, "--jobs");
                 jobs = raw.parse::<usize>().unwrap_or(0).clamp(1, 64);
@@ -472,14 +512,16 @@ fn run_batch(args: &[String]) {
                         match encode_export(&sess.asset, &out_fmt, include_hulls, ue_cm, quantize) {
                             Ok(out_bytes) => {
                                 let out_ext = match out_fmt.as_str() {
-                                    "studio" | "normal_png" | "ao_png" | "albedo_png" | "orm_png" | "zebra_png" | "zebra" => "png",
+                                    "studio" | "normal_png" | "ao_png" | "albedo_png"
+                                    | "orm_png" | "zebra_png" | "zebra" => "png",
                                     "usda_ue" => "usda",
                                     "usdz_ue" => "usdz",
                                     "glb_q" | "glb-q" => "glb",
                                     "mjcf" => "xml",
                                     other => other,
                                 };
-                                let dest = Path::new(dir).join(format!("{stem}_{idx:04}.{out_ext}"));
+                                let dest =
+                                    Path::new(dir).join(format!("{stem}_{idx:04}.{out_ext}"));
                                 if let Err(e) = fs::write(&dest, out_bytes) {
                                     fail_cnt.fetch_add(1, Ordering::Relaxed);
                                     local_errs.push(format!("{path}: write failed: {e}"));
@@ -498,7 +540,10 @@ fn run_batch(args: &[String]) {
                 local_errs
             }));
         }
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     });
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -15,11 +15,11 @@ Hullyeah (`hullyeah-3d`) is a pure-Rust/WASM zero-dependency headless 3D scan & 
 }
 ```
 
-### Exposed Tools (`636` `o200k` tokens total — strictly `< 650`, 100% parity across native & WASM MCP)
+### Exposed Tools (`643` `o200k` tokens total — strictly `< 650`, 100% parity across native & WASM MCP)
 | Tool | Purpose |
 |---|---|
-| `eval` | Execute transactional `Hullyeah-Pipe` v0.4 mesh conditioning code (`weld(preserve_parts=)`, `repair_non_manifold`, `align_principal`, `flatten_base`, `simplify_planar`, `remesh`, `subdivide`, `local_remesh`, `voxel_remesh`, `decimate`, `quadrify(retopo=, all_quads=)`, `fair`, `stabilize`, `audit`, `lod`, `uv_pack`, `bake_maps(gpu=)`, `decompose(per_part=)`, `physics`; `strict: true` auto-rolls back failed contracts including `watertight`, `grounded`, `stable`, `self_intersections == 0`, `within_intersections == 0`, `contact_islands == 1`, `floating_parts == 0`, `panel_rms_deg`, `sym_err`, `tip_angle_deg`, while reporting candidate diagnostics). |
-| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, Kiln A.3 `val_irr`/`sl_1k`/`zf_pct`, parts, PBR materials, quads, exact inertia/stability, Tier-0 contact/symmetry audit, volume, bbox, UV coverage/`texel_cv`, baked maps, LODs, collision hulls) without mutating state. |
+| `eval` | Execute transactional `Hullyeah-Pipe` v0.4 mesh conditioning code (`weld(preserve_parts=)`, `repair_non_manifold`, `align_principal`, `flatten_base`, `simplify_planar`, `remesh`, `subdivide`, `local_remesh`, `voxel_remesh`, `decimate`, `quadrify(retopo=, all_quads=, quads=, size=)`, `fair`, `stabilize`, `audit`, `lod`, `uv_pack`, `bake_maps(gpu=)`, `decompose(per_part=)`, `physics`; `strict: true` auto-rolls back failed contracts including `watertight`, `grounded`, `stable`, `self_intersections == 0`, `within_intersections == 0`, `contact_islands == 1`, `floating_parts == 0`, `panel_rms_deg`, `sym_err`, `tip_angle_deg`, while reporting candidate diagnostics). |
+| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, Kiln A.3 `val_irr`/`sl_1k`/`zf_pct`, parts, PBR materials, quads, exact inertia/stability, Tier-0 contact/symmetry audit, volume, bbox, UV coverage/`texel_cv`/Tissot `omega_p95_deg`, baked maps, LODs, collision hulls) without mutating state. |
 | `tx` | O(1) `Arc` copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`. |
 | `export` | Export conditioned asset to `.glb` (multi-part + embedded Normal/ORM/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls; `quantize: true` for `KHR_mesh_quantization`), 64-byte-aligned `.usdz` (OpenUSD + `UsdPreviewSurface` + embedded PBR PNGs + hulls), OpenUSD `.usda` (`PhysicsMassAPI`), `.obj` (native quads), `.stl`, Godot 4 `.tscn`, MuJoCo `.xml` (MJCF), ROS `.urdf`, UV `.svg`, 4-view warm studio clay `.png`, 4-view Class-A `zebra` diagnostic `.png`, or standalone baked `normal`/`ao`/`orm`/`albedo` PNGs. |
 

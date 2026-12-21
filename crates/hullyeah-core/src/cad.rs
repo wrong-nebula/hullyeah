@@ -1,8 +1,8 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
 use crate::math::{Vec2, Vec3};
 use crate::mesh::Mesh;
 use crate::repair::{fill_holes, fix_normals, weld_ex};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Diagnostic report returned by `align_principal`.
 #[derive(Debug, Clone)]
@@ -55,8 +55,12 @@ pub fn align_principal(mesh: &mut Mesh, prefer_up: &str, mode: &str) -> CadAlign
         let mut hi = f64::NEG_INFINITY;
         for &v in &mesh.verts {
             let p = v.dot(ax);
-            if p < lo { lo = p; }
-            if p > hi { hi = p; }
+            if p < lo {
+                lo = p;
+            }
+            if p > hi {
+                hi = p;
+            }
         }
         extents[k] = (hi - lo).max(0.0);
     }
@@ -66,14 +70,18 @@ pub fn align_principal(mesh: &mut Mesh, prefer_up: &str, mode: &str) -> CadAlign
         "tallest" | "longest" | "max" => {
             let mut best = 0;
             for k in 1..3 {
-                if extents[k] > extents[best] { best = k; }
+                if extents[k] > extents[best] {
+                    best = k;
+                }
             }
             best
         }
         "shortest" | "min" | "flat" => {
             let mut best = 0;
             for k in 1..3 {
-                if extents[k] < extents[best] { best = k; }
+                if extents[k] < extents[best] {
+                    best = k;
+                }
             }
             best
         }
@@ -102,7 +110,11 @@ pub fn align_principal(mesh: &mut Mesh, prefer_up: &str, mode: &str) -> CadAlign
     let max_h = extents[i0].max(extents[i1]).max(1e-9);
     let x_idx = if (extents[i0] - extents[i1]).abs() <= 1e-3 * max_h {
         // Nearly equal horizontal extents (square cross-section): pick axis closest to +X
-        if frame[i0].x.abs() >= frame[i1].x.abs() { i0 } else { i1 }
+        if frame[i0].x.abs() >= frame[i1].x.abs() {
+            i0
+        } else {
+            i1
+        }
     } else if extents[i0] >= extents[i1] {
         i0
     } else {
@@ -126,6 +138,7 @@ pub fn align_principal(mesh: &mut Mesh, prefer_up: &str, mode: &str) -> CadAlign
         let d = *v - center;
         *v = center + Vec3::new(d.dot(x_axis), d.dot(y_axis), d.dot(z_axis));
     }
+    mesh.transform_surfaces_ortho(center, x_axis, y_axis, z_axis);
 
     let axis_aligned_area_ratio = compute_axis_alignment_ratio(mesh, 5.0);
     CadAlignReport {
@@ -153,7 +166,11 @@ fn compute_axis_alignment_ratio(mesh: &Mesh, tol_deg: f64) -> f64 {
             aligned += area;
         }
     }
-    if total > 1e-12 { aligned / total } else { 0.0 }
+    if total > 1e-12 {
+        aligned / total
+    } else {
+        0.0
+    }
 }
 
 /// Find dominant orthogonal planar face-normal frame using unsigned-axis Gauss-sphere clustering.
@@ -196,7 +213,11 @@ fn dominant_face_normal_frame(mesh: &Mesh, min_coverage: f64) -> Option<[Vec3; 3
             }
         }
         if let Some(ci) = best_idx {
-            let sign = if n.dot(clusters[ci].axis) >= 0.0 { 1.0 } else { -1.0 };
+            let sign = if n.dot(clusters[ci].axis) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
             clusters[ci].sum = clusters[ci].sum + n * (area * sign);
             clusters[ci].area += area;
             let norm = clusters[ci].sum.norm();
@@ -204,7 +225,11 @@ fn dominant_face_normal_frame(mesh: &Mesh, min_coverage: f64) -> Option<[Vec3; 3
                 clusters[ci].axis = norm;
             }
         } else if clusters.len() < 128 {
-            clusters.push(Cluster { sum: n * area, axis: n, area });
+            clusters.push(Cluster {
+                sum: n * area,
+                axis: n,
+                area,
+            });
         }
     }
 
@@ -268,9 +293,21 @@ fn dominant_face_normal_frame(mesh: &Mesh, min_coverage: f64) -> Option<[Vec3; 3
         }
         // Order by refined weight descending before Gram-Schmidt so the strongest planes anchor the frame
         let mut ord = [0usize, 1, 2];
-        ord.sort_by(|&a, &b| weights[b].partial_cmp(&weights[a]).unwrap_or(Ordering::Equal));
-        let a0 = if weights[ord[0]] > 1e-12 { sums[ord[0]].norm() } else { axes[ord[0]] };
-        let a1_raw = if weights[ord[1]] > 1e-12 { sums[ord[1]].norm() } else { axes[ord[1]] };
+        ord.sort_by(|&a, &b| {
+            weights[b]
+                .partial_cmp(&weights[a])
+                .unwrap_or(Ordering::Equal)
+        });
+        let a0 = if weights[ord[0]] > 1e-12 {
+            sums[ord[0]].norm()
+        } else {
+            axes[ord[0]]
+        };
+        let a1_raw = if weights[ord[1]] > 1e-12 {
+            sums[ord[1]].norm()
+        } else {
+            axes[ord[1]]
+        };
         let a1 = (a1_raw - a0 * a1_raw.dot(a0)).norm();
         if a0.len_sq() > 0.5 && a1.len_sq() > 0.5 {
             e0 = a0;
@@ -284,7 +321,11 @@ fn dominant_face_normal_frame(mesh: &Mesh, min_coverage: f64) -> Option<[Vec3; 3
 
 /// Area-weighted surface covariance PCA frame via exact 3x3 symmetric Jacobi eigensolver.
 fn area_weighted_pca_frame(mesh: &Mesh) -> [Vec3; 3] {
-    let default = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+    let default = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
     let mut total_area = 0.0;
     let mut mean = Vec3::ZERO;
     for &t in &mesh.tris {
@@ -333,8 +374,16 @@ fn area_weighted_pca_frame(mesh: &Mesh) -> [Vec3; 3] {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..24 {
         let (mut p, mut q, mut best) = (0usize, 1usize, cov[0][1].abs());
-        if cov[0][2].abs() > best { best = cov[0][2].abs(); p = 0; q = 2; }
-        if cov[1][2].abs() > best { best = cov[1][2].abs(); p = 1; q = 2; }
+        if cov[0][2].abs() > best {
+            best = cov[0][2].abs();
+            p = 0;
+            q = 2;
+        }
+        if cov[1][2].abs() > best {
+            best = cov[1][2].abs();
+            p = 1;
+            q = 2;
+        }
         if best < 1e-15 {
             break;
         }
@@ -417,11 +466,27 @@ pub fn flatten_base(mesh: &mut Mesh, tol_ratio: f64, depth: Option<f64>) -> usiz
     let keep_parts = mesh.has_parts();
 
     let mut new_verts = mesh.verts.clone();
-    let mut new_colors = if keep_colors { mesh.colors.clone() } else { Vec::new() };
+    let mut new_colors = if keep_colors {
+        mesh.colors.clone()
+    } else {
+        Vec::new()
+    };
     let mut new_tris: Vec<[usize; 3]> = Vec::with_capacity(mesh.tris.len());
-    let mut new_uvs: Vec<[Vec2; 3]> = if keep_uvs { Vec::with_capacity(mesh.tris.len()) } else { Vec::new() };
-    let mut new_mats: Vec<u16> = if keep_mats { Vec::with_capacity(mesh.tris.len()) } else { Vec::new() };
-    let mut new_parts: Vec<u16> = if keep_parts { Vec::with_capacity(mesh.tris.len()) } else { Vec::new() };
+    let mut new_uvs: Vec<[Vec2; 3]> = if keep_uvs {
+        Vec::with_capacity(mesh.tris.len())
+    } else {
+        Vec::new()
+    };
+    let mut new_mats: Vec<u16> = if keep_mats {
+        Vec::with_capacity(mesh.tris.len())
+    } else {
+        Vec::new()
+    };
+    let mut new_parts: Vec<u16> = if keep_parts {
+        Vec::with_capacity(mesh.tris.len())
+    } else {
+        Vec::new()
+    };
 
     // Shared edge intersection cache (scoped per part so multi-part touching seams stay separate!)
     let mut edge_cache: HashMap<(u16, usize, usize), usize> = HashMap::new();
@@ -441,15 +506,15 @@ pub fn flatten_base(mesh: &mut Mesh, tol_ratio: f64, depth: Option<f64>) -> usiz
         } else {
             0.5
         };
-        let key = if i_a < i_b { (part_id, i_a, i_b) } else { (part_id, i_b, i_a) };
+        let key = if i_a < i_b {
+            (part_id, i_a, i_b)
+        } else {
+            (part_id, i_b, i_a)
+        };
         if let Some(&idx) = cache.get(&key) {
             return (idx, t);
         }
-        let p = Vec3::new(
-            va.x + (vb.x - va.x) * t,
-            va.y + (vb.y - va.y) * t,
-            z_cut,
-        );
+        let p = Vec3::new(va.x + (vb.x - va.x) * t, va.y + (vb.y - va.y) * t, z_cut);
         let idx = verts.len();
         verts.push(p);
         if keep_colors {
@@ -474,7 +539,11 @@ pub fn flatten_base(mesh: &mut Mesh, tol_ratio: f64, depth: Option<f64>) -> usiz
     for (ti, &tri) in mesh.tris.iter().enumerate() {
         let pid = if keep_parts { mesh.tri_part[ti] } else { 0 };
         let mid = if keep_mats { mesh.tri_mat[ti] } else { 0 };
-        let uv = if keep_uvs { mesh.uvs[ti] } else { [Vec2::ZERO; 3] };
+        let uv = if keep_uvs {
+            mesh.uvs[ti]
+        } else {
+            [Vec2::ZERO; 3]
+        };
 
         let above = [
             mesh.verts[tri[0]].z >= z_cut,
@@ -486,39 +555,65 @@ pub fn flatten_base(mesh: &mut Mesh, tol_ratio: f64, depth: Option<f64>) -> usiz
             0 => continue,
             3 => {
                 new_tris.push(tri);
-                if keep_uvs { new_uvs.push(uv); }
-                if keep_mats { new_mats.push(mid); }
-                if keep_parts { new_parts.push(pid); }
+                if keep_uvs {
+                    new_uvs.push(uv);
+                }
+                if keep_mats {
+                    new_mats.push(mid);
+                }
+                if keep_parts {
+                    new_parts.push(pid);
+                }
             }
             1 => {
                 // Rotate so index 0 is the single above vertex
-                let rot = if above[0] { 0 } else if above[1] { 1 } else { 2 };
+                let rot = if above[0] {
+                    0
+                } else if above[1] {
+                    1
+                } else {
+                    2
+                };
                 let a = tri[rot];
                 let b = tri[(rot + 1) % 3];
                 let c = tri[(rot + 2) % 3];
                 let uva = uv[rot];
                 let uvb = uv[(rot + 1) % 3];
                 let uvc = uv[(rot + 2) % 3];
-                let (v_ab, tab) = get_cut_vert(pid, a, b, &mut new_verts, &mut new_colors, &mut edge_cache);
-                let (v_ac, tac) = get_cut_vert(pid, a, c, &mut new_verts, &mut new_colors, &mut edge_cache);
+                let (v_ab, tab) =
+                    get_cut_vert(pid, a, b, &mut new_verts, &mut new_colors, &mut edge_cache);
+                let (v_ac, tac) =
+                    get_cut_vert(pid, a, c, &mut new_verts, &mut new_colors, &mut edge_cache);
                 new_tris.push([a, v_ab, v_ac]);
                 if keep_uvs {
                     new_uvs.push([uva, lerp_uv(uva, uvb, tab), lerp_uv(uva, uvc, tac)]);
                 }
-                if keep_mats { new_mats.push(mid); }
-                if keep_parts { new_parts.push(pid); }
+                if keep_mats {
+                    new_mats.push(mid);
+                }
+                if keep_parts {
+                    new_parts.push(pid);
+                }
             }
             2 => {
                 // Rotate so index 2 is the single below vertex (0 & 1 are above)
-                let rot = if !above[2] { 0 } else if !above[0] { 1 } else { 2 };
+                let rot = if !above[2] {
+                    0
+                } else if !above[0] {
+                    1
+                } else {
+                    2
+                };
                 let a = tri[rot];
                 let b = tri[(rot + 1) % 3];
                 let c = tri[(rot + 2) % 3];
                 let uva = uv[rot];
                 let uvb = uv[(rot + 1) % 3];
                 let uvc = uv[(rot + 2) % 3];
-                let (v_bc, tbc) = get_cut_vert(pid, b, c, &mut new_verts, &mut new_colors, &mut edge_cache);
-                let (v_ca, tca) = get_cut_vert(pid, c, a, &mut new_verts, &mut new_colors, &mut edge_cache);
+                let (v_bc, tbc) =
+                    get_cut_vert(pid, b, c, &mut new_verts, &mut new_colors, &mut edge_cache);
+                let (v_ca, tca) =
+                    get_cut_vert(pid, c, a, &mut new_verts, &mut new_colors, &mut edge_cache);
                 let uv_bc = lerp_uv(uvb, uvc, tbc);
                 let uv_ca = lerp_uv(uvc, uva, tca);
                 new_tris.push([a, b, v_bc]);
@@ -772,7 +867,10 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
             v_tri_sets.insert(key);
         }
 
-        let common_neighbors = u_neighbors.iter().filter(|w| **w != v && v_neighbors.contains(w)).count();
+        let common_neighbors = u_neighbors
+            .iter()
+            .filter(|w| **w != v && v_neighbors.contains(w))
+            .count();
         if common_neighbors != shared_tris {
             return None; // Violates manifold link condition!
         }
@@ -846,8 +944,23 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
         for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             for (u, v) in [(a, b), (b, a)] {
                 if seeded.insert((u, v)) {
-                    if let Some(cost) = evaluate_half_edge(u, v, &mesh.verts, &tris, &alive, &vert_tris, &orig_n, &orig_d) {
-                        heap.push(PlanarCand { cost, u, v, gen_u: 0, gen_v: 0 });
+                    if let Some(cost) = evaluate_half_edge(
+                        u,
+                        v,
+                        &mesh.verts,
+                        &tris,
+                        &alive,
+                        &vert_tris,
+                        &orig_n,
+                        &orig_d,
+                    ) {
+                        heap.push(PlanarCand {
+                            cost,
+                            u,
+                            v,
+                            gen_u: 0,
+                            gen_v: 0,
+                        });
                     }
                 }
             }
@@ -864,7 +977,18 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
             continue;
         }
         // Re-validate under current live topology
-        if evaluate_half_edge(cand.u, cand.v, &mesh.verts, &tris, &alive, &vert_tris, &orig_n, &orig_d).is_none() {
+        if evaluate_half_edge(
+            cand.u,
+            cand.v,
+            &mesh.verts,
+            &tris,
+            &alive,
+            &vert_tris,
+            &orig_n,
+            &orig_d,
+        )
+        .is_none()
+        {
             continue;
         }
 
@@ -874,7 +998,11 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
         // Collect affected neighbors before mutating
         let mut affected_verts: HashSet<usize> = HashSet::new();
         affected_verts.insert(v);
-        let u_tris_snapshot: Vec<usize> = vert_tris[u].iter().copied().filter(|&ti| alive[ti]).collect();
+        let u_tris_snapshot: Vec<usize> = vert_tris[u]
+            .iter()
+            .copied()
+            .filter(|&ti| alive[ti])
+            .collect();
 
         for ti in u_tris_snapshot {
             let t = tris[ti];
@@ -917,7 +1045,16 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
             }
         }
         for (a, b) in recheck {
-            if let Some(cost) = evaluate_half_edge(a, b, &mesh.verts, &tris, &alive, &vert_tris, &orig_n, &orig_d) {
+            if let Some(cost) = evaluate_half_edge(
+                a,
+                b,
+                &mesh.verts,
+                &tris,
+                &alive,
+                &vert_tris,
+                &orig_n,
+                &orig_d,
+            ) {
                 heap.push(PlanarCand {
                     cost,
                     u: a,
@@ -935,12 +1072,28 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
 
     // Compact surviving triangles and vertices cleanly
     let mut new_tris = Vec::with_capacity(live_tris);
-    let mut new_uvs = if keep_uvs { Vec::with_capacity(live_tris) } else { Vec::new() };
-    let mut new_mats = if keep_mats { Vec::with_capacity(live_tris) } else { Vec::new() };
-    let mut new_parts = if keep_parts { Vec::with_capacity(live_tris) } else { Vec::new() };
+    let mut new_uvs = if keep_uvs {
+        Vec::with_capacity(live_tris)
+    } else {
+        Vec::new()
+    };
+    let mut new_mats = if keep_mats {
+        Vec::with_capacity(live_tris)
+    } else {
+        Vec::new()
+    };
+    let mut new_parts = if keep_parts {
+        Vec::with_capacity(live_tris)
+    } else {
+        Vec::new()
+    };
     let mut vmap = vec![usize::MAX; nv];
     let mut new_verts = Vec::with_capacity(nv);
-    let mut new_colors = if keep_colors { Vec::with_capacity(nv) } else { Vec::new() };
+    let mut new_colors = if keep_colors {
+        Vec::with_capacity(nv)
+    } else {
+        Vec::new()
+    };
 
     for ti in 0..nt {
         if !alive[ti] {
@@ -959,9 +1112,15 @@ pub fn simplify_planar(mesh: &mut Mesh, max_angle_deg: f64, max_dev_ratio: f64) 
             *slot = vmap[old_v];
         }
         new_tris.push(t);
-        if keep_uvs { new_uvs.push(mesh.uvs[ti]); }
-        if keep_mats { new_mats.push(mesh.tri_mat[ti]); }
-        if keep_parts { new_parts.push(mesh.tri_part[ti]); }
+        if keep_uvs {
+            new_uvs.push(mesh.uvs[ti]);
+        }
+        if keep_mats {
+            new_mats.push(mesh.tri_mat[ti]);
+        }
+        if keep_parts {
+            new_parts.push(mesh.tri_part[ti]);
+        }
     }
 
     mesh.verts = new_verts;
