@@ -1,33 +1,33 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 1.0 MB native (903 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring 4-wide SIMD BVH4 + SoA leaf packets (NEON + AVX2/SSE2), opt-in zero-crate Apple Metal GPU baking (`--features gpu`, up to `4096²`), multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 64-byte-aligned `.usdz` + `KHR_mesh_quantization` `.glb` (`2.07×` smaller), field-aligned 4-RoSy quad retopology (`all_quads=true`), multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
+**A ~1.5 MB native (~567 KB gzipped WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner and pure-quad retopology engine — featuring SQuadGen-inspired analytic quadric, Steinmetz, beveled-Cartesian & 4-RoSy motorcycle-graph pure-quad retopology (`quadrify(retopo=true, all_quads=true, quads=, size=)`, `S_l = 1.000` across CAD primitives & sweeps), punctured Cube-Sphere & developable quad-chart `[0, 1]²` UV unwrapping (`omega_p95_deg`), OpenSubdiv Catmull-Clark `.usda`/`.usdz` crease export, 4-wide SIMD BVH4 + SoA leaf packets (NEON + AVX2/SSE2), opt-in zero-crate Apple Metal GPU baking (`--features gpu`, up to `4096²`), multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 64-byte-aligned `.usdz` + `KHR_mesh_quantization` `.glb` (`2.07×` smaller), multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Hullyeah — 1.0 MB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
+  <img src="assets/readme_hero.png" alt="Hullyeah — Pure-Rust 3D Mesh Conditioner & Pure-Quad Retopology Engine for Games, CAD & Robotics" width="100%" />
 </p>
 
-Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
+Hullyeah replaces the ~1 GB **Blender + PyMeshLab + Instant Meshes / QuadriFlow + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry scans and [Sculta](https://github.com/wrong-nebula/sculta) CAD `.glb`, `.obj`, `.ply`, and `.stl` meshes into watertight, pure-quad or QEM-decimated, zero-self-intersection, grounded, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Sculta's CAD boolean kernel.
 
 ---
 
 ## Cross-engine goal planner
 
-Start from an existing mesh to generate hulls or an inspection report. A conditioned mesh can also feed an animation or a render, regardless of where it was modeled. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
+Start from an existing mesh to generate hulls or an inspection report. A conditioned mesh can also feed an animation or a render, regardless of where it was modeled. The standalone [Goal Planner (`wrong-nebula/planner`)](https://github.com/wrong-nebula/planner) works backward from requested outputs across all six engines with parallel waves, persistent MCP worker pools, early-cutoff SHA-256 CAS, multi-user `"session"` multiplexing, and turnkey `mote` setup (`gateway.py mote-init`). Rigid assembly is one available recipe. [Goal planner docs](https://wrong.systems/planner/)
 
-Available engines include [Forma](https://github.com/wrong-nebula/forma) for geometry and CAD export, Hullyeah for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
+Available engines include [Clipen](https://github.com/wrong-nebula/clipen) for 2D vector CAD, [Sculta](https://github.com/wrong-nebula/sculta) for 3D geometry and CAD export, Hullyeah for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://wrong.systems/rootcause/) for procedural terrain and flora.
 
 ## Measured Head-to-Head (`macOS arm64`)
 
 | Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.4 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **1.0 MB** CLI/MCP · **903 KB** WASM (`+17 KB` for `--features gpu` Metal) | **~950× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **~1.5 MB** CLI/MCP · **~567 KB** gzipped WASM (`+17 KB` for `--features gpu` Metal) | **~635× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports — even with `--features gpu` Metal) | Pure Rust |
 | **Cold Single-Mesh CLI Run** | **2,008.7 ms** (`Blender`) · **1,550 ms** (`trimesh`+`xatlas`) | **15.2 ms** (`statue`, *full QEM + UV + hulls + GLB*) | **`132×` vs Blender · `~100×` vs Python** |
 | **Multi-Core `hullyeah batch` (200 `.glb`s)** | **2,008.7 ms/mesh** (`Blender`) · **1,616.6 ms/mesh** (`Python`) | **2.71 ms/mesh** (`541.8 ms` med / `500.1 ms` best = **`369–400 meshes/s`**) | **`741×` vs Blender · `596×` vs Python** |
 | **4-Wide SIMD BVH4 + Metal GPU Raytrace AO** | 1,257.5 ms (`1024²` 64-spp 8-core NEON CPU) | **325.4 ms** `1024²` 64-spp Metal GPU · **650 ms** `2048²` (`2.53M` texels) | **`3.86×` GPU** · **`1.62×` BVH4 CPU** |
 | **327k-Tri High-Poly Scan (`load + weld + repair + normals`)** | — | **`58.6 ms` load** · **`1.95 s` full 327k-tri repair** (flat-sort DSU `stats()`) | Verified on 983k raw verts |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
-| **MCP Tool Schema Budget** | — | **636 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
+| **MCP Tool Schema Budget** | — | **643 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
 | **1,000-Model Held-Out Forma Stress Test** | — | **1,000 / 1,000 (100.0% PASS)** in **10.14 s** total (`P95 = 130.0 ms`, external `trimesh` oracle) | 10 families × 100 seeds |
 | **Exact Polyhedral Inertia vs. `trimesh` Oracle** | `trimesh` + `scipy` | **`< 2.1e-5` rel err** (`< 1e-9` exact verts) across multi-material Forma assemblies → MJCF / URDF / OpenUSD | Auto density + stability |
 | **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
@@ -40,17 +40,19 @@ Available engines include [Forma](https://github.com/wrong-nebula/forma) for geo
   <img src="assets/readme_diagnostics.png" alt="Built-In Zero-GPU Warm Clay & Zebra Diagnostic Lenses + 5 Compiled 8-Bit Neural Scorers (5.1 KB)" width="100%" />
 </p>
 
-### Forma ↔ Hullyeah Bidirectional Interoperability & High-Poly Toughness
+### Sculta ↔ Hullyeah Bidirectional Interoperability, Pure-Quad Retopo & High-Poly Toughness
 
 | Capability | Operations / Exports |
 |---|---|
-| **Multi-Material PBR & Packed ORM** | Preserves per-material `baseColorFactor`, `metallic`, `roughness`, `emissive`, `usemtl`/`UsdPreviewSurface`+`GeomSubset` across all geometry ops; bakes single-draw-call glTF 2.0 **Packed ORM (`R=AO, G=Roughness, B=Metallic`)** (`--orm-map`, `map: "orm"`). |
-| **Multi-Part Assembly Conditioning** | `preserve_parts=true` isolates vertex welding & component pruning across touching CAD sub-bodies; `decompose(per_part=true)` emits articulated per-part `UCX_<part>_*` hulls in `.glb`, `.usda`, `.tscn`, `.xml`, and `.urdf`. |
+| **Analytic Quadric, Steinmetz, Beveled-Cartesian & 4-RoSy Pure-Quad Retopo** | `\| quadrify(angle=30, preserve_uvs=true, retopo=true, all_quads=true, quads=, size=)` consumes lossless Sculta `.glb` `sculta_surfaces` / `quad_tris` metadata **or** auto-detects analytic `{Plane, Cylinder, Cone, Sphere, Torus}` quadrics (including Plücker-axis torus elbows) & $C^1$ tangent-fillet blends directly from raw `.stl`/`.obj` triangle soup. Features per-part isolated multi-part retopology, beveled/filleted multi-hole `90°` Cartesian quad grids + concentric valence-4 O-grid bore pockets (`S_l = 1.000` on CAD quadrics, sweeps & filleted blocks), canonical Steinmetz curved-on-curved intersection loop synchronization, preserved `(u, v)` sweep/loft quad mantles, 4-RoSy motorcycle-graph chart paving on organic scans with target quad count/edge-length control (`quads=`, `size=`), SQuadGen loop-simplicity telemetry (`S_fl`, `S_el`, `S_l`, `N_c`, `N_I`, Scaled Jacobian), and native quad `.glb` (`quad_tris`), `.obj`, `.ply` (`ascii`/`binary`), and OpenSubdiv Catmull-Clark `.usda`/`.usdz` (`subdivisionScheme = "catmullClark"` + `creaseIndices`/`creaseSharpnesses`) export. |
+| **Punctured Cube-Sphere & Developable Quad-Chart `[0, 1]²` UVs** | `\| uv_pack(angle=45, margin=0.01)` automatically dispatches to structured quad-chart UV unwrapping when `quad_report` is active: 6-chart punctured Cube-Sphere welding around nozzles/bores (`35 -> 8` macro charts), exact polar paper-cone sectors, Mercator/Coons developable cylinder/torus/sweep unrolling, 6-axis hemisphere chart coalescing on organic scans, and Tissot angular distortion telemetry (`omega_p95_deg`, `assert omega_p95_deg <= D`). |
+| **Multi-Material PBR & Packed ORM** | Preserves per-material `baseColorFactor`, `metallic`, `roughness`, `emissive`, `usemtl`/`UsdPreviewSurface`+`GeomSubset` across all geometry & quad-retopo ops; bakes single-draw-call glTF 2.0 **Packed ORM (`R=AO, G=Roughness, B=Metallic`)** (`--orm-map`, `map: "orm"`). |
+| **Multi-Part Assembly Conditioning** | `preserve_parts=true` isolates vertex welding, component pruning & `quadrify_retopo` across touching CAD sub-bodies; `decompose(per_part=true)` emits articulated per-part `UCX_<part>_*` hulls in `.glb`, `.usda`, `.tscn`, `.xml`, and `.urdf`. |
 | **Robotics & Physics Sim Export** | `\| physics(density=, mass=)` computes exact signed-tetrahedron mass, CoM, 3×3 inertia tensor, Jacobi principal axes, auto material-name densities, and 2D support-polygon tipping stability (`assert stable`, `assert mass`, `assert support_margin`). Exports self-contained **MuJoCo 3.x MJCF (`.xml`)**, **ROS/Gazebo/Isaac URDF (`.urdf`)**, and **OpenUSD `PhysicsRigidBodyAPI` + `PhysicsMassAPI` (`.usda`)**. |
-| **Scan-to-CAD Reverse Path (`Hullyeah → Forma`)** | `\| align_principal(up=, mode=)` (dominant face-normal frame + area-weighted PCA fallback), `\| flatten_base(tol=, depth=)` (exact plane-clip + ear-clipped dead-flat `z=0` datum base), and `\| simplify_planar(angle=, tol=)` (collapses coplanar/collinear facets while locking 3-plane CAD corners). |
+| **Scan-to-CAD Reverse Path (`Hullyeah → Sculta`)** | `\| align_principal(up=, mode=)` (dominant face-normal frame + area-weighted PCA fallback), `\| flatten_base(tol=, depth=)` (exact plane-clip + ear-clipped dead-flat `z=0` datum base), and `\| simplify_planar(angle=, tol=)` (collapses coplanar/collinear facets while locking 3-plane CAD corners). |
 | **High-Poly & Broken GenAI Soup Toughness** | `\| voxel_remesh(res=64, smooth=2, project=true)` (leak-proof exterior-flood-fill SDF + Freudenthal 6-tetrahedra + fold/collision-guarded BVH projection) + `assert self_intersections == 0` (BVH Möller–Trumbore check) + flat-sort DSU `stats()` (`58.6 ms` load on 327k tris). |
 | **Form Hygiene, Equilibrium & Tier-0 Audit** | `\| fair(iters=3, tau=0.0025, restore=0.35, crease=60, pin_base=true)` (Dirichlet crease-pinned implicit cotangent fairing + exact volume projection), `\| stabilize(strength=1.0, margin=0.0)` (Make-It-Stand base-anchored shear -> `assert stable`, `assert tip_angle_deg`), and `\| audit(gap_tol=0.004, crease=45)` (multi-part spatial contact graph `contact_islands`, unweighted macro/micro `floating_parts`, split `within_intersections`/`cross_intersections`, smooth `panel_rms_deg`, and bilateral `sym_err`). |
-| **Quad Retopo, Local K/R/U & Subdivision** | `\| quadrify(angle=30, preserve_uvs=true, retopo=true, all_quads=true)` (Taubin curvature + crease-locked 4-RoSy cross-field, field-aligned edge flips, optional 100% all-quad midpoint split -> native quad `.obj`/`.usda`/`.usdz`), `\| local_remesh(select=, rings=, density=)` (region-locked K/R/U defect/spatial refinement with `ic == 100`), `\| subdivide(levels=1, compensate=true, crease=)` (shrinkage-compensated Loop subdivision), plus Kiln A.3 topology metrics (`val_irr`, `sl_1k`, `zf_pct`). |
+| **Local K/R/U Refinement & Loop Subdivision** | `\| local_remesh(select=, rings=, density=)` (region-locked K/R/U defect/spatial refinement with `ic == 100`), `\| subdivide(levels=1, compensate=true, crease=)` (shrinkage-compensated Loop subdivision), plus Kiln A.3 topology metrics (`val_irr`, `sl_1k`, `zf_pct`). |
 | **Zero-Dep `.usdz` & `KHR_mesh_quantization` `.glb`** | `--usdz asset.usdz` (64-byte-aligned uncompressed ZIP with `asset.usda`, `UsdPreviewSurface`, embedded Normal/ORM/Albedo PNGs, `PhysicsMassAPI` & hulls for Apple Quick Look / VisionOS / Isaac Sim) and `--quantize` (`i16` positions + TRS dequant, `i8` normals/tangents, `u16` UVs/indices — **`2.07×` smaller** `.glb` with full `parse_glb` round-trip). |
 | **Opt-In Metal GPU Compute (`--features gpu`)** | Zero-crate Apple `Metal.framework` Unified Memory compute shaders for `bake_maps(res=2048, samples=64, ao="raytrace", gpu=true)` (up to `4096²` bakes, **`3.86×` faster** `1024²` 64-spp raytrace vs. 8-core NEON CPU, `+17 KB` binary delta). |
 | **Warm Studio Clay & Zebra Diagnostic Lenses** | Zero-GPU software G-buffer renderer: crease-aware smooth normals, 3-point Oren-Nayar warm alabaster clay + 12-tap horizon SSAO + curvature cavity darkening (`--png` / `studio`), plus 4-view Nyquist-antialiased Zebra stripes + Contact AO + Curvature `H` diagnostic lens (`--zebra`, MCP `map: "zebra"`, WASM `"zebra_png"`). |
@@ -128,7 +130,14 @@ hullyeah batch --out-dir ./ready --out-fmt glb --jobs 8 \
   -e '| weld(eps=1e-4) | keep_largest(1) | fix_normals() | fill_holes() | decimate(tris=1500) | uv_pack() | decompose(max_hulls=6) | assert(watertight)' \
   ./raw_scans/*.glb
 
-# Stream directly via stdin/stdout for Scan-to-CAD (Hullyeah -> Forma) in mm
+# Pure-Quad CAD / Raw-.STL Retopology -> OpenSubdiv Catmull-Clark .usda/.obj/.glb + [0, 1]^2 UVs
+hullyeah eval --in cad_part.glb --strict \
+  --out part_quads.glb \
+  --obj part_quads.obj \
+  --usda part_opensubdiv.usda \
+  -e '| weld(preserve_parts=true) | fix_normals() | quadrify(retopo=true, all_quads=true) | uv_pack() | assert(watertight) | assert(quad_ratio == 1.0)'
+
+# Stream directly via stdin/stdout for Scan-to-CAD (Hullyeah -> Sculta) in mm
 cat raw_tilted_scan.glb \
   | hullyeah eval --in - --strict --out - --out-fmt stl --out-unit mm \
     -e '| weld() | voxel_remesh(res=64) | align_principal() | flatten_base() | simplify_planar(angle=2.0) | assert(watertight) | assert(stable) | assert(self_intersections == 0)' \
@@ -183,7 +192,7 @@ const zebraBytes  = await exportAsset(pipeline, "zebra_png");  // 4-view Class-A
 
 ```bash
 cargo test
-cargo build --release                      # 1.0 MB zero-dep native CLI & MCP
+cargo build --release                      # ~1.5 MB zero-dep native CLI & MCP
 cargo build --release --features gpu       # +17 KB zero-crate Apple Metal GPU backend (macOS)
 npm run build:wasm
 npm test
