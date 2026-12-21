@@ -4665,6 +4665,283 @@ mod tests {
         );
     }
 
+    #[test]
+    fn beveled_multi_hole_plate_paves_structured_cartesian_grid() {
+        use crate::mesh::{ortho_ref_dir, AnalyticSurface, SurfaceRef};
+        use crate::quad::quadrify_retopo;
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        // Build a watertight 2-part assembly:
+        // Part 0 ("plate"): 0.24 x 0.16 x 0.02 plate with `segs=3` vertical corner bevels (r=0.012)
+        //                   and 2 circular through-bores (`16` segs each, r=0.014 at x = ±0.055, y = 0).
+        // Part 1 ("pin"):   standalone cylinder so `quadrify_retopo_multipart` is also exercised.
+        let mut m = Mesh::new("beveled_plate_assy");
+        m.part_names = vec!["plate".to_string(), "pin".to_string()];
+
+        let hx = 0.12_f64;
+        let hy = 0.08_f64;
+        let hz = 0.02_f64;
+        let rb = 0.012_f64;
+        let segs_c = 3usize;
+        let z_ax = Vec3::new(0.0, 0.0, 1.0);
+
+        // Surfaces:
+        // 0: +Z top plane, 1: -Z bottom plane,
+        // 2..6: +Y, -Y, +X, -X side planes,
+        // 6..10: 4 corner bevel cylinders,
+        // 10..12: 2 bore cylinders,
+        // 12..15: part-1 pin cylinder + caps
+        m.surfaces.push(AnalyticSurface::Plane {
+            origin: Vec3::new(0.0, 0.0, hz),
+            normal: z_ax,
+            ref_dir: Vec3::new(1.0, 0.0, 0.0),
+        });
+        m.surfaces.push(AnalyticSurface::Plane {
+            origin: Vec3::ZERO,
+            normal: -z_ax,
+            ref_dir: Vec3::new(1.0, 0.0, 0.0),
+        });
+        for (o, n) in [
+            (Vec3::new(0.0, hy, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Vec3::new(0.0, -hy, 0.0), Vec3::new(0.0, -1.0, 0.0)),
+            (Vec3::new(hx, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(-hx, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)),
+        ] {
+            m.surfaces.push(AnalyticSurface::Plane {
+                origin: o,
+                normal: n,
+                ref_dir: ortho_ref_dir(n, None),
+            });
+        }
+        let corners = [
+            (hx - rb, -hy + rb, -FRAC_PI_2),
+            (hx - rb, hy - rb, 0.0),
+            (-hx + rb, hy - rb, FRAC_PI_2),
+            (-hx + rb, -hy + rb, std::f64::consts::PI),
+        ];
+        for &(cx, cy, _) in &corners {
+            m.surfaces.push(AnalyticSurface::Cylinder {
+                origin: Vec3::new(cx, cy, 0.0),
+                axis: z_ax,
+                ref_dir: Vec3::new(1.0, 0.0, 0.0),
+                radius: rb,
+            });
+        }
+        let bores = [(-0.055_f64, 0.0_f64), (0.055_f64, 0.0_f64)];
+        let r_bore = 0.014_f64;
+        let m_bore = 16usize;
+        for &(bx, by) in &bores {
+            m.surfaces.push(AnalyticSurface::Cylinder {
+                origin: Vec3::new(bx, by, 0.0),
+                axis: z_ax,
+                ref_dir: Vec3::new(1.0, 0.0, 0.0),
+                radius: r_bore,
+            });
+        }
+
+        // Outer CCW profile (`4 * (segs_c + 1) = 16` vertices: alternating 3 bevel arcs + 1 straight wall)
+        let mut outer_xy: Vec<([f64; 2], u16)> = Vec::new();
+        // Corner 0 (bottom-right: -pi/2 .. 0), wall +X (surf 4), Corner 1 (top-right: 0 .. pi/2), wall +Y (surf 2),
+        // Corner 2 (top-left: pi/2 .. pi), wall -X (surf 5), Corner 3 (bottom-left: pi .. 3pi/2), wall -Y (surf 3)
+        let wall_after_corner = [4u16, 2u16, 5u16, 3u16];
+        for (ci, &(cx, cy, a0)) in corners.iter().enumerate() {
+            let c_surf = (6 + ci) as u16;
+            for s in 0..=segs_c {
+                let ang = a0 + FRAC_PI_2 * (s as f64 / segs_c as f64);
+                let next_surf = if s < segs_c { c_surf } else { wall_after_corner[ci] };
+                outer_xy.push(([cx + rb * ang.cos(), cy + rb * ang.sin()], next_surf));
+            }
+        }
+        let n_out = outer_xy.len();
+        let mut bot_out = Vec::with_capacity(n_out);
+        let mut top_out = Vec::with_capacity(n_out);
+        for &([x, y], _) in &outer_xy {
+            bot_out.push(m.verts.len());
+            m.verts.push(Vec3::new(x, y, 0.0));
+            top_out.push(m.verts.len());
+            m.verts.push(Vec3::new(x, y, hz));
+        }
+
+        let push_t = |m_ref: &mut Mesh, tri: [usize; 3], surf_id: u16, same_sense: bool, part: u16| {
+            m_ref.tris.push(tri);
+            m_ref.tri_surface.push(Some(SurfaceRef::new(surf_id, same_sense)));
+            m_ref.tri_part.push(part);
+        };
+
+        for i in 0..n_out {
+            let j = (i + 1) % n_out;
+            let sid = outer_xy[i].1;
+            push_t(&mut m, [bot_out[i], bot_out[j], top_out[j]], sid, true, 0);
+            push_t(&mut m, [bot_out[i], top_out[j], top_out[i]], sid, true, 0);
+        }
+
+        let mut bot_holes: Vec<Vec<usize>> = Vec::new();
+        let mut top_holes: Vec<Vec<usize>> = Vec::new();
+        for (bi, &(bx, by)) in bores.iter().enumerate() {
+            let b_sid = (10 + bi) as u16;
+            let mut bh = Vec::with_capacity(m_bore);
+            let mut th = Vec::with_capacity(m_bore);
+            for s in 0..m_bore {
+                let ang = TAU * (s as f64 / m_bore as f64);
+                let x = bx + r_bore * ang.cos();
+                let y = by + r_bore * ang.sin();
+                bh.push(m.verts.len());
+                m.verts.push(Vec3::new(x, y, 0.0));
+                th.push(m.verts.len());
+                m.verts.push(Vec3::new(x, y, hz));
+            }
+            for s in 0..m_bore {
+                let sn = (s + 1) % m_bore;
+                // Inward normal -> `same_sense = false`
+                push_t(&mut m, [bh[sn], bh[s], th[s]], b_sid, false, 0);
+                push_t(&mut m, [bh[sn], th[s], th[sn]], b_sid, false, 0);
+            }
+            bot_holes.push(bh);
+            top_holes.push(th);
+        }
+
+        // Triangulate top (`+Z`) and bottom (`-Z`) holed beveled caps using 2D bridge + ear-clip
+        let mut cap_pts_2d: Vec<[f64; 2]> = outer_xy.iter().map(|&(p, _)| p).collect();
+        let outer_loc: Vec<usize> = (0..n_out).collect();
+        let mut holes_cw_loc: Vec<Vec<usize>> = Vec::new();
+        for &(bx, by) in &bores {
+            let base = cap_pts_2d.len();
+            for s in 0..m_bore {
+                let ang = TAU * (s as f64 / m_bore as f64);
+                cap_pts_2d.push([bx + r_bore * ang.cos(), by + r_bore * ang.sin()]);
+            }
+            holes_cw_loc.push((0..m_bore).rev().map(|s| base + s).collect());
+        }
+        let map_top = |lid: usize| -> usize {
+            if lid < n_out {
+                top_out[lid]
+            } else {
+                let rem = lid - n_out;
+                top_holes[rem / m_bore][rem % m_bore]
+            }
+        };
+        let map_bot = |lid: usize| -> usize {
+            if lid < n_out {
+                bot_out[lid]
+            } else {
+                let rem = lid - n_out;
+                bot_holes[rem / m_bore][rem % m_bore]
+            }
+        };
+        let cap_quads = crate::pave::pave_2d_pocket_all_quads(&mut cap_pts_2d, &outer_loc, &holes_cw_loc, 0.08).unwrap();
+        let extra_cnt = cap_pts_2d.len() - (n_out + bores.len() * m_bore);
+        let top_extra_base = m.verts.len();
+        for &[x, y] in &cap_pts_2d[(n_out + bores.len() * m_bore)..] {
+            m.verts.push(Vec3::new(x, y, hz));
+        }
+        let bot_extra_base = m.verts.len();
+        for &[x, y] in &cap_pts_2d[(n_out + bores.len() * m_bore)..] {
+            m.verts.push(Vec3::new(x, y, 0.0));
+        }
+        let _ = extra_cnt;
+        let map_top_all = |lid: usize| -> usize {
+            let fixed = n_out + bores.len() * m_bore;
+            if lid < fixed { map_top(lid) } else { top_extra_base + (lid - fixed) }
+        };
+        let map_bot_all = |lid: usize| -> usize {
+            let fixed = n_out + bores.len() * m_bore;
+            if lid < fixed { map_bot(lid) } else { bot_extra_base + (lid - fixed) }
+        };
+        for q in &cap_quads {
+            push_t(&mut m, [map_top_all(q[0]), map_top_all(q[1]), map_top_all(q[2])], 0, true, 0);
+            push_t(&mut m, [map_top_all(q[0]), map_top_all(q[2]), map_top_all(q[3])], 0, true, 0);
+            push_t(&mut m, [map_bot_all(q[0]), map_bot_all(q[2]), map_bot_all(q[1])], 1, true, 0);
+            push_t(&mut m, [map_bot_all(q[0]), map_bot_all(q[3]), map_bot_all(q[2])], 1, true, 0);
+        }
+
+        // Part 1 ("pin"): simple watertight 16-gon cylinder offset to z = [0.04, 0.08]
+        let s_pin_cyl = m.surfaces.len() as u16;
+        m.surfaces.push(AnalyticSurface::Cylinder {
+            origin: Vec3::new(0.0, 0.0, 0.04),
+            axis: z_ax,
+            ref_dir: Vec3::new(1.0, 0.0, 0.0),
+            radius: 0.01,
+        });
+        let s_pin_top = m.surfaces.len() as u16;
+        m.surfaces.push(AnalyticSurface::Plane {
+            origin: Vec3::new(0.0, 0.0, 0.08),
+            normal: z_ax,
+            ref_dir: Vec3::new(1.0, 0.0, 0.0),
+        });
+        let s_pin_bot = m.surfaces.len() as u16;
+        m.surfaces.push(AnalyticSurface::Plane {
+            origin: Vec3::new(0.0, 0.0, 0.04),
+            normal: -z_ax,
+            ref_dir: Vec3::new(1.0, 0.0, 0.0),
+        });
+        let vc_bot = m.verts.len();
+        m.verts.push(Vec3::new(0.0, 0.0, 0.04));
+        let vc_top = m.verts.len();
+        m.verts.push(Vec3::new(0.0, 0.0, 0.08));
+        let mut p_bot = Vec::with_capacity(16);
+        let mut p_top = Vec::with_capacity(16);
+        for s in 0..16 {
+            let ang = TAU * (s as f64 / 16.0);
+            p_bot.push(m.verts.len());
+            m.verts.push(Vec3::new(0.01 * ang.cos(), 0.01 * ang.sin(), 0.04));
+            p_top.push(m.verts.len());
+            m.verts.push(Vec3::new(0.01 * ang.cos(), 0.01 * ang.sin(), 0.08));
+        }
+        for s in 0..16 {
+            let sn = (s + 1) % 16;
+            push_t(&mut m, [p_bot[s], p_bot[sn], p_top[sn]], s_pin_cyl, true, 1);
+            push_t(&mut m, [p_bot[s], p_top[sn], p_top[s]], s_pin_cyl, true, 1);
+            push_t(&mut m, [vc_top, p_top[s], p_top[sn]], s_pin_top, true, 1);
+            push_t(&mut m, [vc_bot, p_bot[sn], p_bot[s]], s_pin_bot, true, 1);
+        }
+        m.source_quads.clear();
+        assert!(m.stats().watertight);
+
+        let qr = quadrify_retopo(
+            &mut m,
+            QuadOptions {
+                retopo: true,
+                all_quads: true,
+                ..QuadOptions::default()
+            },
+        );
+        assert!(m.stats().watertight && m.stats().non_manifold_edges == 0);
+        assert_eq!(qr.residual_tris.len(), 0);
+        assert_eq!(qr.non_manifold_edges, 0);
+        assert_eq!(m.used_part_count(), 2);
+        assert!(
+            qr.quads.len() < 1200,
+            "beveled 2-hole plate + pin must not suffer 4x global subdivision bloat, got {} quads",
+            qr.quads.len()
+        );
+
+        // Verify top plate (`z ~= 0.02`, part 0) is dominated by axis-aligned Cartesian grid quads
+        let mut top_quads = 0usize;
+        let mut axis_aligned_top_quads = 0usize;
+        for q in &qr.quads {
+            if q.part == Some(0)
+                && q.verts
+                    .iter()
+                    .all(|&vi| (m.verts[vi].z - hz).abs() < 1e-5)
+            {
+                top_quads += 1;
+                let all_ortho = (0..4).all(|s| {
+                    let d = (m.verts[q.verts[(s + 1) & 3]] - m.verts[q.verts[s]]).norm();
+                    d.x.abs() > 0.94 || d.y.abs() > 0.94
+                });
+                if all_ortho {
+                    axis_aligned_top_quads += 1;
+                }
+            }
+        }
+        assert!(
+            top_quads >= 24 && axis_aligned_top_quads * 100 >= top_quads * 55,
+            "expected >= 55% axis-aligned Cartesian quads on beveled holed top plate, got {}/{}",
+            axis_aligned_top_quads,
+            top_quads
+        );
+    }
+
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     #[test]
     fn metal_gpu_fast_sdf_and_raytrace_ao_match_cpu() {

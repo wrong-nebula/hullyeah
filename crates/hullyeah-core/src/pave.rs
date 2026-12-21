@@ -843,8 +843,9 @@ pub fn pave_holed_planar_caps(
             .and_then(|sr| surfs.get(sr.id as usize))
             .is_some_and(|s| !matches!(s, AnalyticSurface::Plane { .. }))
     });
-    let all_planar_cad =
-        target_h.is_some() && !patches.is_empty() && tri_surfs.iter().all(Option::is_some);
+    let all_planar_cad = (target_h.is_some() || mesh.has_surfaces())
+        && !patches.is_empty()
+        && tri_surfs.iter().all(Option::is_some);
     if cap_specs.is_empty() && !has_curved_patch && !all_planar_cad {
         return false;
     }
@@ -854,6 +855,7 @@ pub fn pave_holed_planar_caps(
     //    - Allow exact straight axial/slant rulings on partial `Cylinder`/`Cone` panels (e.g. box fillets)
     //      to synchronize subdivision counts with adjacent planar walls!
     let mut curved_locked = fx_map::<u64, bool>(patches.len() * 16 + 16);
+    let mut curved_incident = fx_map::<u64, bool>(patches.len() * 16 + 16);
     for (&key, &(t0, t1)) in &edge_inc {
         let bdy_or_crease = t1 == NONE || tri_patch[t0] != tri_patch[t1];
         if !bdy_or_crease {
@@ -868,11 +870,28 @@ pub fn pave_holed_planar_caps(
                 continue;
             }
             if let Some(s) = tri_surfs[ti].and_then(|sr| surfs.get(sr.id as usize)) {
-                if !matches!(s, AnalyticSurface::Plane { .. })
-                    && !crate::pave_curved::is_straight_curved_ruling(s, pu, pv, diag)
-                {
-                    curved_locked.insert(key, true);
+                if !matches!(s, AnalyticSurface::Plane { .. }) {
+                    curved_incident.insert(key, true);
+                    if !crate::pave_curved::is_straight_curved_ruling(s, pu, pv, diag) {
+                        curved_locked.insert(key, true);
+                    }
                 }
+            }
+        }
+    }
+
+    let mut cap_edge_use_cnt = fx_map::<u64, u32>(cap_specs.len() * 32 + 16);
+    for spec in &cap_specs {
+        let n = spec.outer_vids.len();
+        for i in 0..n {
+            let key = edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]);
+            *cap_edge_use_cnt.entry(key).or_insert(0) += 1;
+        }
+        for hlp in &spec.hole_vids {
+            let hn = hlp.len();
+            for i in 0..hn {
+                let key = edge_key_u64(hlp[i], hlp[(i + 1) % hn]);
+                *cap_edge_use_cnt.entry(key).or_insert(0) += 1;
             }
         }
     }
@@ -919,7 +938,9 @@ pub fn pave_holed_planar_caps(
                             let u = lp[i];
                             let v = lp[(i + 1) % lp.len()];
                             let key = edge_key_u64(u, v);
-                            if !curved_locked.contains_key(&key) {
+                            if !curved_locked.contains_key(&key)
+                                && !cap_edge_use_cnt.contains_key(&key)
+                            {
                                 let len = (mesh.verts[v] - mesh.verts[u]).len();
                                 let k = (len / h_side).round().clamp(1.0, 64.0) as usize;
                                 let entry = split_counts.entry(key).or_insert(1);
@@ -934,15 +955,34 @@ pub fn pave_holed_planar_caps(
         }
     }
 
-    // Pool canonical `(u, chiral_sign * v)` coordinates across parallel rectilinear caps WITHIN each rigid part so
-    // asymmetric collinear CSG vertices on `+N` vs `-N` caps subdivide at identical grid lines without cross-part bleeding!
-    let mut parallel_uv_pool =
-        fx_map::<(u16, (i32, i32, i32)), (Vec<f64>, Vec<f64>, f64)>(cap_specs.len());
+    // Pre-seed single-hole Polar O-Grid outer edge counts (`polar_single_hole_m`) first so adjacent
+    // rectilinear caps with rectangular lug cutouts adopt the exact same elementary grid step count!
+    let mut polar_locked = fx_map::<u64, usize>(cap_specs.len() * 4);
     for spec in &cap_specs {
+        if let Some(m) = spec.polar_single_hole_m {
+            let n = spec.outer_vids.len();
+            for i in 0..n {
+                let key = edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]);
+                if !curved_locked.contains_key(&key) {
+                    let entry = split_counts.entry(key).or_insert(1);
+                    if m > *entry {
+                        *entry = m;
+                    }
+                    let pe = polar_locked.entry(key).or_insert(1);
+                    if m > *pe {
+                        *pe = m;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pool canonical `(u, chiral_sign * v)` coordinates across parallel rectilinear-dominant caps
+    // (including beveled/filleted CAD plates & rectangular lug holes) WITHIN each rigid part so
+    // `+N` vs `-N` caps subdivide at identical grid lines without cross-part bleeding!
+    type RectCapClass = (bool, Vec<[f64; 2]>, Vec<bool>, Vec<(usize, Vec<[f64; 2]>)>);
+    let classify_rect_cap = |spec: &PlanarCapSpec| -> RectCapClass {
         let n = spec.outer_vids.len();
-        let all_unlocked = (0..n).all(|i| {
-            !curved_locked.contains_key(&edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]))
-        });
         let canon_uv: Vec<[f64; 2]> = spec
             .outer_vids
             .iter()
@@ -951,13 +991,73 @@ pub fn pave_holed_planar_caps(
                 [p.dot(spec.e_u), p.dot(spec.e_v) * spec.chiral_sign]
             })
             .collect();
-        let is_rect = spec.polar_single_hole_m.is_none()
-            && all_unlocked
-            && (0..n).all(|i| {
-                let a = canon_uv[i];
-                let b = canon_uv[(i + 1) % n];
-                (b[0] - a[0]).abs() <= snap_tol || (b[1] - a[1]).abs() <= snap_tol
-            });
+        if spec.polar_single_hole_m.is_some() || n < 4 {
+            return (false, canon_uv, vec![false; n], Vec::new());
+        }
+        let mut edge_is_axis = vec![false; n];
+        let mut axis_len = 0.0_f64;
+        let mut total_len = 0.0_f64;
+        let mut has_horiz = false;
+        let mut has_vert = false;
+        for i in 0..n {
+            let u = spec.outer_vids[i];
+            let v = spec.outer_vids[(i + 1) % n];
+            let len = (mesh.verts[v] - mesh.verts[u]).len();
+            total_len += len;
+            let key = edge_key_u64(u, v);
+            if curved_locked.contains_key(&key) {
+                continue;
+            }
+            let a = canon_uv[i];
+            let b = canon_uv[(i + 1) % n];
+            let du = (b[0] - a[0]).abs();
+            let dv = (b[1] - a[1]).abs();
+            if dv <= snap_tol && du > snap_tol {
+                edge_is_axis[i] = true;
+                has_horiz = true;
+                axis_len += len;
+            } else if du <= snap_tol && dv > snap_tol {
+                edge_is_axis[i] = true;
+                has_vert = true;
+                axis_len += len;
+            }
+        }
+        let is_rect = total_len > 1e-9 && has_horiz && has_vert && axis_len >= 0.45 * total_len;
+        let mut rect_holes = Vec::new();
+        if is_rect {
+            for (hi, hlp) in spec.hole_vids.iter().enumerate() {
+                let hn = hlp.len();
+                if hn < 4 {
+                    continue;
+                }
+                let huv: Vec<[f64; 2]> = hlp
+                    .iter()
+                    .map(|&vi| {
+                        let p = mesh.verts[vi];
+                        [p.dot(spec.e_u), p.dot(spec.e_v) * spec.chiral_sign]
+                    })
+                    .collect();
+                let all_hole_axis = (0..hn).all(|k| {
+                    let key = edge_key_u64(hlp[k], hlp[(k + 1) % hn]);
+                    if curved_locked.contains_key(&key) {
+                        return false;
+                    }
+                    let a = huv[k];
+                    let b = huv[(k + 1) % hn];
+                    (b[0] - a[0]).abs() <= snap_tol || (b[1] - a[1]).abs() <= snap_tol
+                });
+                if all_hole_axis {
+                    rect_holes.push((hi, huv));
+                }
+            }
+        }
+        (is_rect, canon_uv, edge_is_axis, rect_holes)
+    };
+
+    let mut parallel_uv_pool =
+        fx_map::<(u16, (i32, i32, i32)), (Vec<f64>, Vec<f64>, f64)>(cap_specs.len());
+    for spec in &cap_specs {
+        let (is_rect, canon_uv, edge_is_axis, rect_holes) = classify_rect_cap(spec);
         if is_rect {
             let cn = spec.e_u.cross(spec.e_v) * spec.chiral_sign;
             let n_key = (
@@ -972,33 +1072,27 @@ pub fn pave_holed_planar_caps(
                 .entry(n_key)
                 .or_insert_with(|| (Vec::new(), Vec::new(), spec.h_ideal));
             entry.2 = entry.2.min(spec.h_ideal);
-            for p in canon_uv {
-                entry.0.push(p[0]);
-                entry.1.push(p[1]);
+            let n = canon_uv.len();
+            for i in 0..n {
+                if edge_is_axis[i] {
+                    for p in [canon_uv[i], canon_uv[(i + 1) % n]] {
+                        entry.0.push(p[0]);
+                        entry.1.push(p[1]);
+                    }
+                }
+            }
+            for (_, huv) in &rect_holes {
+                for &p in huv {
+                    entry.0.push(p[0]);
+                    entry.1.push(p[1]);
+                }
             }
         }
     }
 
     for spec in &cap_specs {
         let n = spec.outer_vids.len();
-        let canon_uv: Vec<[f64; 2]> = spec
-            .outer_vids
-            .iter()
-            .map(|&vi| {
-                let p = mesh.verts[vi];
-                [p.dot(spec.e_u), p.dot(spec.e_v) * spec.chiral_sign]
-            })
-            .collect();
-        let all_unlocked = (0..n).all(|i| {
-            !curved_locked.contains_key(&edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]))
-        });
-        let is_rectilinear = spec.polar_single_hole_m.is_none()
-            && all_unlocked
-            && (0..n).all(|i| {
-                let a = canon_uv[i];
-                let b = canon_uv[(i + 1) % n];
-                (b[0] - a[0]).abs() <= snap_tol || (b[1] - a[1]).abs() <= snap_tol
-            });
+        let (is_rectilinear, canon_uv, edge_is_axis, rect_holes) = classify_rect_cap(spec);
 
         let mut u_breaks = Vec::new();
         let mut v_breaks = Vec::new();
@@ -1042,68 +1136,119 @@ pub fn pave_holed_planar_caps(
             for w in v_breaks.windows(2) {
                 kv_elem.push(((w[1] - w[0]) / h_pool).round().clamp(1.0, 32.0) as usize);
             }
+
+            // Adopt any pre-seeded `polar_locked` elementary-interval split counts (e.g. lug walls)
+            let mut adopt_polar_edge = |u: usize, v: usize, a: [f64; 2], b: [f64; 2]| {
+                let key = edge_key_u64(u, v);
+                let Some(&m_req) = polar_locked.get(&key) else {
+                    return;
+                };
+                if (b[1] - a[1]).abs() <= snap_tol && !ku_elem.is_empty() {
+                    let lo = a[0].min(b[0]);
+                    let hi = a[0].max(b[0]);
+                    for (idx, w) in u_breaks.windows(2).enumerate() {
+                        if (w[0] - lo).abs() <= 1.5 * snap_tol && (w[1] - hi).abs() <= 1.5 * snap_tol {
+                            ku_elem[idx] = ku_elem[idx].max(m_req);
+                        }
+                    }
+                } else if (b[0] - a[0]).abs() <= snap_tol && !kv_elem.is_empty() {
+                    let lo = a[1].min(b[1]);
+                    let hi = a[1].max(b[1]);
+                    for (idx, w) in v_breaks.windows(2).enumerate() {
+                        if (w[0] - lo).abs() <= 1.5 * snap_tol && (w[1] - hi).abs() <= 1.5 * snap_tol {
+                            kv_elem[idx] = kv_elem[idx].max(m_req);
+                        }
+                    }
+                }
+            };
+            for i in 0..n {
+                if edge_is_axis[i] {
+                    adopt_polar_edge(
+                        spec.outer_vids[i],
+                        spec.outer_vids[(i + 1) % n],
+                        canon_uv[i],
+                        canon_uv[(i + 1) % n],
+                    );
+                }
+            }
+            for (hi, huv) in &rect_holes {
+                let hlp = &spec.hole_vids[*hi];
+                let hn = hlp.len();
+                for k_i in 0..hn {
+                    adopt_polar_edge(hlp[k_i], hlp[(k_i + 1) % hn], huv[k_i], huv[(k_i + 1) % hn]);
+                }
+            }
         }
+
+        let compute_rect_split = |u: usize, v: usize, a: [f64; 2], b: [f64; 2]| -> (usize, Option<Vec<f64>>) {
+            let (breaks, elems, axis) = if (b[1] - a[1]).abs() <= snap_tol {
+                (&u_breaks, &ku_elem, 0usize)
+            } else {
+                (&v_breaks, &kv_elem, 1usize)
+            };
+            let (c_lo_vid, c_hi_vid) = if u < v {
+                (a[axis], b[axis])
+            } else {
+                (b[axis], a[axis])
+            };
+            let span = c_hi_vid - c_lo_vid;
+            let lo = a[axis].min(b[axis]) - 0.5 * snap_tol;
+            let hi = a[axis].max(b[axis]) + 0.5 * snap_tol;
+            let mut k_sum = 0usize;
+            let mut ts = Vec::new();
+            for (idx, w) in breaks.windows(2).enumerate() {
+                if w[0] >= lo && w[1] <= hi {
+                    let ke = elems[idx];
+                    k_sum += ke;
+                    if span.abs() > snap_tol {
+                        for s in 0..=ke {
+                            let coord = w[0] + (w[1] - w[0]) * (s as f64 / ke as f64);
+                            let t = (coord - c_lo_vid) / span;
+                            if t > 1e-5 && t < 1.0 - 1e-5 {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            ts.sort_by(f64::total_cmp);
+            let mut dedup_ts: Vec<f64> = Vec::new();
+            for t in ts {
+                if dedup_ts.last().is_none_or(|&prev| (t - prev).abs() > 1e-5) {
+                    dedup_ts.push(t);
+                }
+            }
+            let k_eff = k_sum.max(1);
+            let custom_ts = (dedup_ts.len() + 1 == k_eff && k_eff >= 2).then_some(dedup_ts);
+            (k_eff, custom_ts)
+        };
 
         for i in 0..n {
             let u = spec.outer_vids[i];
             let v = spec.outer_vids[(i + 1) % n];
             let key = edge_key_u64(u, v);
             let mut custom_ts: Option<Vec<f64>> = None;
+            let mut is_grid_split = false;
             let k = if curved_locked.contains_key(&key) {
                 1usize
+            } else if let Some(&m) = polar_locked.get(&key) {
+                m
             } else if let Some(m) = spec.polar_single_hole_m {
                 m
-            } else if is_rectilinear && !ku_elem.is_empty() && !kv_elem.is_empty() {
-                let a = canon_uv[i];
-                let b = canon_uv[(i + 1) % n];
-                let (breaks, elems, axis) = if (b[1] - a[1]).abs() <= snap_tol {
-                    (&u_breaks, &ku_elem, 0usize)
-                } else {
-                    (&v_breaks, &kv_elem, 1usize)
-                };
-                let (c_lo_vid, c_hi_vid) = if u < v {
-                    (a[axis], b[axis])
-                } else {
-                    (b[axis], a[axis])
-                };
-                let span = c_hi_vid - c_lo_vid;
-                let lo = a[axis].min(b[axis]) - 0.5 * snap_tol;
-                let hi = a[axis].max(b[axis]) + 0.5 * snap_tol;
-                let mut k_sum = 0usize;
-                let mut ts = Vec::new();
-                for (idx, w) in breaks.windows(2).enumerate() {
-                    if w[0] >= lo && w[1] <= hi {
-                        let ke = elems[idx];
-                        k_sum += ke;
-                        if span.abs() > snap_tol {
-                            for s in 0..=ke {
-                                let coord = w[0] + (w[1] - w[0]) * (s as f64 / ke as f64);
-                                let t = (coord - c_lo_vid) / span;
-                                if t > 1e-5 && t < 1.0 - 1e-5 {
-                                    ts.push(t);
-                                }
-                            }
-                        }
-                    }
-                }
-                ts.sort_by(f64::total_cmp);
-                let mut dedup_ts: Vec<f64> = Vec::new();
-                for t in ts {
-                    if dedup_ts.last().is_none_or(|&prev| (t - prev).abs() > 1e-5) {
-                        dedup_ts.push(t);
-                    }
-                }
-                let k_eff = k_sum.max(1);
-                if dedup_ts.len() + 1 == k_eff && k_eff >= 2 {
-                    custom_ts = Some(dedup_ts);
-                }
+            } else if is_rectilinear && edge_is_axis[i] && !ku_elem.is_empty() && !kv_elem.is_empty() {
+                let (k_eff, cts) = compute_rect_split(u, v, canon_uv[i], canon_uv[(i + 1) % n]);
+                custom_ts = cts;
+                is_grid_split = true;
                 k_eff
             } else {
                 let len = (mesh.verts[v] - mesh.verts[u]).len();
                 (len / spec.h_ideal).round().clamp(1.0, 32.0) as usize
             };
             let entry = split_counts.entry(key).or_insert(1);
-            if k > *entry {
+            let override_for_grid = is_grid_split
+                && !polar_locked.contains_key(&key)
+                && !split_custom_ts.contains_key(&key);
+            if k > *entry || override_for_grid {
                 *entry = k;
                 if let Some(ts) = custom_ts {
                     split_custom_ts.insert(key, ts);
@@ -1112,47 +1257,116 @@ pub fn pave_holed_planar_caps(
                 }
             }
         }
+
+        // Subdivide unlocked rectilinear interior hole edges (e.g. rectangular lug cutouts) on the same `(u, v)` grid!
+        if is_rectilinear && !ku_elem.is_empty() && !kv_elem.is_empty() {
+            for (hi, huv) in &rect_holes {
+                let hlp = &spec.hole_vids[*hi];
+                let hn = hlp.len();
+                for k_i in 0..hn {
+                    let u = hlp[k_i];
+                    let v = hlp[(k_i + 1) % hn];
+                    let key = edge_key_u64(u, v);
+                    if curved_locked.contains_key(&key) || polar_locked.contains_key(&key) {
+                        continue;
+                    }
+                    let (k_eff, custom_ts) = compute_rect_split(u, v, huv[k_i], huv[(k_i + 1) % hn]);
+                    let entry = split_counts.entry(key).or_insert(1);
+                    if k_eff > *entry || !split_custom_ts.contains_key(&key) {
+                        *entry = k_eff;
+                        if let Some(ts) = custom_ts {
+                            split_custom_ts.insert(key, ts);
+                        } else {
+                            split_custom_ts.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Ensure EVEN total boundary edge count on every paveable cap (with canonical 3D perpendicular
     // midpoint tie-breaking so parallel `+N` and `-N` caps increment the exact same vertical wall!)
-    for spec in &cap_specs {
-        let n = spec.outer_vids.len();
-        let outer_sum: usize = (0..n)
-            .map(|i| {
-                let key = edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]);
-                split_counts.get(&key).copied().unwrap_or(1)
-            })
-            .sum();
-        let holes_sum: usize = spec.hole_vids.iter().map(Vec::len).sum();
-        if !(outer_sum + holes_sum).is_multiple_of(2) {
-            let raw_n = spec.e_u.cross(spec.e_v);
-            let canon_n = raw_n * spec.chiral_sign;
-            let mut best_key = None;
-            let mut best_rank = (i64::MIN, i64::MIN, i64::MIN);
-            for i in 0..n {
-                let u = spec.outer_vids[i];
-                let v = spec.outer_vids[(i + 1) % n];
-                let key = edge_key_u64(u, v);
-                if curved_locked.contains_key(&key) {
-                    continue;
+    for _parity_pass in 0..2 {
+        for spec in &cap_specs {
+            let n = spec.outer_vids.len();
+            let outer_sum: usize = (0..n)
+                .map(|i| {
+                    let key = edge_key_u64(spec.outer_vids[i], spec.outer_vids[(i + 1) % n]);
+                    split_counts.get(&key).copied().unwrap_or(1)
+                })
+                .sum();
+            let holes_sum: usize = spec
+                .hole_vids
+                .iter()
+                .map(|hlp| {
+                    let hn = hlp.len();
+                    (0..hn)
+                        .map(|i| {
+                            let key = edge_key_u64(hlp[i], hlp[(i + 1) % hn]);
+                            split_counts.get(&key).copied().unwrap_or(1)
+                        })
+                        .sum::<usize>()
+                })
+                .sum();
+            if !(outer_sum + holes_sum).is_multiple_of(2) {
+                let raw_n = spec.e_u.cross(spec.e_v);
+                let canon_n = raw_n * spec.chiral_sign;
+                let mut best_key = None;
+                let mut best_rank = (i64::MIN, i64::MIN, i64::MIN, i64::MIN);
+                for i in 0..n {
+                    let u = spec.outer_vids[i];
+                    let v = spec.outer_vids[(i + 1) % n];
+                    let key = edge_key_u64(u, v);
+                    if curved_locked.contains_key(&key) || polar_locked.contains_key(&key) {
+                        continue;
+                    }
+                    let tier = match (
+                        curved_incident.contains_key(&key),
+                        cap_edge_use_cnt.get(&key).copied().unwrap_or(1) > 1,
+                    ) {
+                        (false, false) => 2_i64,
+                        (false, true) => 1_i64,
+                        (true, _) => 0_i64,
+                    };
+                    let len = (mesh.verts[v] - mesh.verts[u]).len();
+                    let mid = (mesh.verts[u] + mesh.verts[v]) * 0.5;
+                    let mid_perp = mid - canon_n * mid.dot(canon_n);
+                    let rank = (
+                        tier,
+                        (len * 1e6).round() as i64,
+                        (mid_perp.dot(Vec3::new(0.8241, 0.5173, 0.2317)) * 1e6).round() as i64,
+                        (mid_perp.dot(Vec3::new(-0.3912, 0.7819, -0.4851)) * 1e6).round() as i64,
+                    );
+                    if rank > best_rank {
+                        best_rank = rank;
+                        best_key = Some(key);
+                    }
                 }
-                let len = (mesh.verts[v] - mesh.verts[u]).len();
-                let mid = (mesh.verts[u] + mesh.verts[v]) * 0.5;
-                let mid_perp = mid - canon_n * mid.dot(canon_n);
-                let rank = (
-                    (len * 1e6).round() as i64,
-                    (mid_perp.dot(Vec3::new(0.8241, 0.5173, 0.2317)) * 1e6).round() as i64,
-                    (mid_perp.dot(Vec3::new(-0.3912, 0.7819, -0.4851)) * 1e6).round() as i64,
-                );
-                if rank > best_rank {
-                    best_rank = rank;
-                    best_key = Some(key);
+                if let Some(bk) = best_key {
+                    let cnt = split_counts.entry(bk).or_insert(1);
+                    let old_k = *cnt;
+                    *cnt += 1;
+                    if let Some(ts) = split_custom_ts.get_mut(&bk) {
+                        if ts.len() + 1 == old_k {
+                            let mut best_gap = -1.0_f64;
+                            let mut insert_pos = 0usize;
+                            let mut mid_val = 0.5_f64;
+                            for idx in 0..=ts.len() {
+                                let t0 = if idx == 0 { 0.0 } else { ts[idx - 1] };
+                                let t1 = if idx == ts.len() { 1.0 } else { ts[idx] };
+                                if t1 - t0 > best_gap {
+                                    best_gap = t1 - t0;
+                                    insert_pos = idx;
+                                    mid_val = 0.5 * (t0 + t1);
+                                }
+                            }
+                            ts.insert(insert_pos, mid_val);
+                        } else {
+                            split_custom_ts.remove(&bk);
+                        }
+                    }
                 }
-            }
-            if let Some(bk) = best_key {
-                *split_counts.entry(bk).or_insert(1) += 1;
-                split_custom_ts.remove(&bk);
             }
         }
     }
@@ -1219,16 +1433,60 @@ pub fn pave_holed_planar_caps(
             }
         }
 
+        // Also pair opposite straight rulings across 1-loop partial `Cylinder`/`Cone` fillet panels
+        let mut fillet_ruling_pairs: Vec<(u64, u64)> = Vec::new();
+        for comp in &patches {
+            let is_cyl_or_cone = tri_surfs[comp[0]]
+                .and_then(|sr| surfs.get(sr.id as usize))
+                .is_some_and(|s| {
+                    matches!(s, AnalyticSurface::Cylinder { .. } | AnalyticSurface::Cone { .. })
+                });
+            if !is_cyl_or_cone {
+                continue;
+            }
+            let Some(loops) = extract_patch_boundary_loops(&mesh.tris, comp) else {
+                continue;
+            };
+            if loops.len() != 1 || loops[0].len() < 4 {
+                continue;
+            }
+            let lp = &loops[0];
+            let mut unlocked = Vec::new();
+            let mut locked_cnt = 0usize;
+            for i in 0..lp.len() {
+                let key = edge_key_u64(lp[i], lp[(i + 1) % lp.len()]);
+                if curved_locked.contains_key(&key) {
+                    locked_cnt += 1;
+                } else {
+                    unlocked.push(key);
+                }
+            }
+            if unlocked.len() == 2 && locked_cnt >= 2 && locked_cnt.is_multiple_of(2) {
+                fillet_ruling_pairs.push((unlocked[0], unlocked[1]));
+            }
+        }
+
         let can_edit_edge = |ek: u64| -> bool {
             !curved_locked.contains_key(&ek) && !holed_cap_edges.contains_key(&ek)
         };
         let propagate_rect_opposites =
             |sc: &mut std::collections::HashMap<u64, usize, _>,
              sct: &mut std::collections::HashMap<u64, Vec<f64>, _>| {
-                for _ in 0..8 {
+                for _ in 0..10 {
                     let mut changed = false;
                     for &(ea, eb, _, ec, ed, _) in &rect_h0 {
                         for (x, y) in [(ea, eb), (eb, ea), (ec, ed), (ed, ec)] {
+                            let kx = sc.get(&x).copied().unwrap_or(1);
+                            let ky = sc.get(&y).copied().unwrap_or(1);
+                            if kx > ky && can_edit_edge(y) {
+                                sc.insert(y, kx);
+                                sct.remove(&y);
+                                changed = true;
+                            }
+                        }
+                    }
+                    for &(ra, rb) in &fillet_ruling_pairs {
+                        for (x, y) in [(ra, rb), (rb, ra)] {
                             let kx = sc.get(&x).copied().unwrap_or(1);
                             let ky = sc.get(&y).copied().unwrap_or(1);
                             if kx > ky && can_edit_edge(y) {
@@ -1271,69 +1529,73 @@ pub fn pave_holed_planar_caps(
         }
         propagate_rect_opposites(&mut split_counts, &mut split_custom_ts);
 
-        for comp in &patches {
-            let is_plane = tri_surfs[comp[0]]
-                .and_then(|sr| surfs.get(sr.id as usize))
-                .is_some_and(|s| matches!(s, AnalyticSurface::Plane { .. }));
-            if !is_plane {
-                continue;
-            }
-            let Some(loops) = extract_patch_boundary_loops(&mesh.tris, comp) else {
-                continue;
-            };
-            if loops.len() != 1 || loops[0].len() < 3 {
-                continue;
-            }
-            let lp = &loops[0];
-            let sum: usize = (0..lp.len())
-                .map(|i| {
-                    split_counts
-                        .get(&edge_key_u64(lp[i], lp[(i + 1) % lp.len()]))
-                        .copied()
-                        .unwrap_or(1)
-                })
-                .sum();
-            if !sum.is_multiple_of(2) {
-                let mut n_acc = Vec3::ZERO;
-                for &ti in comp {
-                    let t = mesh.tris[ti];
-                    n_acc = n_acc
-                        + (mesh.verts[t[1]] - mesh.verts[t[0]])
-                            .cross(mesh.verts[t[2]] - mesh.verts[t[0]]);
+        for _h0_pass in 0..2 {
+            for comp in &patches {
+                let is_plane = tri_surfs[comp[0]]
+                    .and_then(|sr| surfs.get(sr.id as usize))
+                    .is_some_and(|s| matches!(s, AnalyticSurface::Plane { .. }));
+                if !is_plane {
+                    continue;
                 }
-                let raw_n = n_acc.norm();
-                let canon_n = if raw_n.dot(Vec3::new(0.2317, 0.5173, 0.8241)) >= 0.0 {
-                    raw_n
-                } else {
-                    -raw_n
+                let Some(loops) = extract_patch_boundary_loops(&mesh.tris, comp) else {
+                    continue;
                 };
-                let mut best_key = None;
-                let mut best_rank = (i64::MIN, i64::MIN, i64::MIN);
-                for i in 0..lp.len() {
-                    let u = lp[i];
-                    let v = lp[(i + 1) % lp.len()];
-                    let key = edge_key_u64(u, v);
-                    if curved_locked.contains_key(&key) || holed_cap_edges.contains_key(&key) {
-                        continue;
-                    }
-                    let len = (mesh.verts[v] - mesh.verts[u]).len();
-                    let mid = (mesh.verts[u] + mesh.verts[v]) * 0.5;
-                    let mid_perp = mid - canon_n * mid.dot(canon_n);
-                    let rank = (
-                        (len * 1e6).round() as i64,
-                        (mid_perp.dot(Vec3::new(0.8241, 0.5173, 0.2317)) * 1e6).round() as i64,
-                        (mid_perp.dot(Vec3::new(-0.3912, 0.7819, -0.4851)) * 1e6).round() as i64,
-                    );
-                    if rank > best_rank {
-                        best_rank = rank;
-                        best_key = Some(key);
-                    }
+                if loops.len() != 1 || loops[0].len() < 3 {
+                    continue;
                 }
-                if let Some(bk) = best_key {
-                    *split_counts.entry(bk).or_insert(1) += 1;
-                    split_custom_ts.remove(&bk);
+                let lp = &loops[0];
+                let sum: usize = (0..lp.len())
+                    .map(|i| {
+                        split_counts
+                            .get(&edge_key_u64(lp[i], lp[(i + 1) % lp.len()]))
+                            .copied()
+                            .unwrap_or(1)
+                    })
+                    .sum();
+                if !sum.is_multiple_of(2) {
+                    let mut n_acc = Vec3::ZERO;
+                    for &ti in comp {
+                        let t = mesh.tris[ti];
+                        n_acc = n_acc
+                            + (mesh.verts[t[1]] - mesh.verts[t[0]])
+                                .cross(mesh.verts[t[2]] - mesh.verts[t[0]]);
+                    }
+                    let raw_n = n_acc.norm();
+                    let canon_n = if raw_n.dot(Vec3::new(0.2317, 0.5173, 0.8241)) >= 0.0 {
+                        raw_n
+                    } else {
+                        -raw_n
+                    }
+                    ;
+                    let mut best_key = None;
+                    let mut best_rank = (i64::MIN, i64::MIN, i64::MIN);
+                    for i in 0..lp.len() {
+                        let u = lp[i];
+                        let v = lp[(i + 1) % lp.len()];
+                        let key = edge_key_u64(u, v);
+                        if curved_locked.contains_key(&key) || holed_cap_edges.contains_key(&key) {
+                            continue;
+                        }
+                        let len = (mesh.verts[v] - mesh.verts[u]).len();
+                        let mid = (mesh.verts[u] + mesh.verts[v]) * 0.5;
+                        let mid_perp = mid - canon_n * mid.dot(canon_n);
+                        let rank = (
+                            (len * 1e6).round() as i64,
+                            (mid_perp.dot(Vec3::new(0.8241, 0.5173, 0.2317)) * 1e6).round() as i64,
+                            (mid_perp.dot(Vec3::new(-0.3912, 0.7819, -0.4851)) * 1e6).round() as i64,
+                        );
+                        if rank > best_rank {
+                            best_rank = rank;
+                            best_key = Some(key);
+                        }
+                    }
+                    if let Some(bk) = best_key {
+                        *split_counts.entry(bk).or_insert(1) += 1;
+                        split_custom_ts.remove(&bk);
+                    }
                 }
             }
+            propagate_rect_opposites(&mut split_counts, &mut split_custom_ts);
         }
     }
 
@@ -3030,6 +3292,37 @@ fn pave_multi_hole_cap(
         quads.clear();
     }
 
+    // Stage A1b: Generalized Cartesian grid core for beveled/filleted rectilinear CAD plates
+    // and plates combining rectangular lug cutouts with circular bolt bores (e.g. `hinge` plates)!
+    let pts_cp_bev = pts.len();
+    if let Some(pockets) =
+        try_emit_beveled_cartesian_grid_core(pts, outer_ccw, holes_cw, 0.20, &mut quads)
+    {
+        let mut all_ok = true;
+        for (p_outer, p_holes) in &pockets {
+            if p_holes.len() == 1 {
+                if let Some(pq) =
+                    pave_single_hole_pocket_ogrid(pts, p_outer, &p_holes[0], chiral_sign)
+                {
+                    quads.extend_from_slice(&pq);
+                    continue;
+                }
+            }
+            let collared = grow_hole_collars_2d(pts, p_outer, p_holes, &mut quads);
+            if let Some(pq) = pave_2d_pocket_all_quads(pts, p_outer, &collared, h_ideal) {
+                quads.extend_from_slice(&pq);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return Some(quads);
+        }
+        pts.truncate(pts_cp_bev);
+        quads.clear();
+    }
+
     // Stage A2: Multi-Hole Circular Annular Flange (`hub_6bolt` / bolt-circle flanges):
     // Periodic `M x K_r` log-radial polar grid + decoupled conformal log-polar O-Grid bolt pockets!
     let pts_cp2 = pts.len();
@@ -3486,6 +3779,791 @@ fn try_emit_cartesian_grid_core(
                     g_vid[i + 1][j],
                     g_vid[i + 1][j + 1],
                     g_vid[i][j + 1],
+                ]);
+            }
+        }
+    }
+    Some(pockets)
+}
+
+/// Generalized `N_u x N_v` Cartesian grid paver for beveled/filleted rectilinear CAD plates
+/// (`bevel(vertical, r, segs=k)`) and plates mixing grid-aligned rectangular lug cutouts with
+/// circular bores:
+/// - Snaps axis-aligned outer straight edges (`>= 45%` of perimeter) and axis-aligned rectangular
+///   interior cutouts directly onto `(xs, ys)`.
+/// - Subdivides free bevel-margin intervals at their midpoints when an odd-segment (`segs=3, 5, ...`)
+///   corner fillet is present so each corner fillet sector has local even boundary parity (`6` edges).
+/// - Uses exact signed half-edge homology `d(Omega \ U Q_k) = d(Omega) - sum d(Q_k)` to extract
+///   pinch-free, even-parity O-grid bore pockets and corner fillet sectors!
+#[allow(clippy::type_complexity)]
+fn try_emit_beveled_cartesian_grid_core(
+    pts: &mut Vec<[f64; 2]>,
+    outer_ccw: &[usize],
+    holes_cw: &[Vec<usize>],
+    margin_factor: f64,
+    quads_out: &mut Vec<[usize; 4]>,
+) -> Option<Vec<(Vec<usize>, Vec<Vec<usize>>)>> {
+    let n_out = outer_ccw.len();
+    if n_out < 10 {
+        return None;
+    }
+    let outer_poly_pts: Vec<[f64; 2]> = outer_ccw.iter().map(|&id| pts[id]).collect();
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for &p in &outer_poly_pts {
+        u_min = u_min.min(p[0]);
+        u_max = u_max.max(p[0]);
+        v_min = v_min.min(p[1]);
+        v_max = v_max.max(p[1]);
+    }
+    let w = u_max - u_min;
+    let h = v_max - v_min;
+    let tol = 1e-3 * (w + h);
+    if w <= 1e-6 || h <= 1e-6 {
+        return None;
+    }
+
+    let mut raw_xs: Vec<f64> = Vec::with_capacity(n_out * 2);
+    let mut raw_ys: Vec<f64> = Vec::with_capacity(n_out * 2);
+    let mut horiz_bdy_segs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut vert_bdy_segs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut outer_is_axis = vec![false; n_out];
+    let mut axis_perim = 0.0_f64;
+    let mut total_perim = 0.0_f64;
+    let mut has_horiz = false;
+    let mut has_vert = false;
+
+    for i in 0..n_out {
+        let a = outer_poly_pts[i];
+        let b = outer_poly_pts[(i + 1) % n_out];
+        let du = (b[0] - a[0]).abs();
+        let dv = (b[1] - a[1]).abs();
+        let len = du.hypot(dv);
+        total_perim += len;
+        if dv <= tol && du > 0.25 * tol {
+            outer_is_axis[i] = true;
+            has_horiz = true;
+            axis_perim += len;
+            raw_xs.extend_from_slice(&[a[0], b[0]]);
+            raw_ys.extend_from_slice(&[a[1], b[1]]);
+            horiz_bdy_segs.push((0.5 * (a[1] + b[1]), a[0].min(b[0]), a[0].max(b[0])));
+        } else if du <= tol && dv > 0.25 * tol {
+            outer_is_axis[i] = true;
+            has_vert = true;
+            axis_perim += len;
+            raw_xs.extend_from_slice(&[a[0], b[0]]);
+            raw_ys.extend_from_slice(&[a[1], b[1]]);
+            vert_bdy_segs.push((0.5 * (a[0] + b[0]), a[1].min(b[1]), a[1].max(b[1])));
+        }
+    }
+    if total_perim <= 1e-9 || !has_horiz || !has_vert || axis_perim < 0.45 * total_perim {
+        return None;
+    }
+
+    for hcw in holes_cw {
+        if hcw.len() < 4 {
+            continue;
+        }
+        let all_axis = (0..hcw.len()).all(|k| {
+            let a = pts[hcw[k]];
+            let b = pts[hcw[(k + 1) % hcw.len()]];
+            (b[0] - a[0]).abs() <= tol || (b[1] - a[1]).abs() <= tol
+        });
+        if all_axis {
+            for k in 0..hcw.len() {
+                let a = pts[hcw[k]];
+                let b = pts[hcw[(k + 1) % hcw.len()]];
+                raw_xs.push(a[0]);
+                raw_ys.push(a[1]);
+                if (b[1] - a[1]).abs() <= tol {
+                    horiz_bdy_segs.push((0.5 * (a[1] + b[1]), a[0].min(b[0]), a[0].max(b[0])));
+                } else {
+                    vert_bdy_segs.push((0.5 * (a[0] + b[0]), a[1].min(b[1]), a[1].max(b[1])));
+                }
+            }
+        }
+    }
+
+    raw_xs.sort_by(f64::total_cmp);
+    raw_ys.sort_by(f64::total_cmp);
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for x in raw_xs {
+        if xs.last().is_none_or(|&last| (x - last).abs() > 1.5 * tol) {
+            xs.push(x);
+        }
+    }
+    for y in raw_ys {
+        if ys.last().is_none_or(|&last| (y - last).abs() > 1.5 * tol) {
+            ys.push(y);
+        }
+    }
+    if xs.len() < 4 || ys.len() < 4 {
+        return None;
+    }
+
+    // Detect odd-segment corner bevel chains (e.g. `segs=3`) and split the unspanned bevel-margin
+    // interval `[xs[i], xs[i+1]]` (or `[ys[j], ys[j+1]]`) at its midpoint so each beveled corner
+    // sector has local EVEN parity (`6` edges instead of `5`) without needing cross-plate corridors!
+    if let Some(first_axis) = outer_is_axis.iter().position(|&f| f) {
+        let mut split_x_mid = vec![false; xs.len() - 1];
+        let mut split_y_mid = vec![false; ys.len() - 1];
+        let mut step = 0usize;
+        while step < n_out {
+            let idx = (first_axis + step) % n_out;
+            if outer_is_axis[idx] {
+                step += 1;
+                continue;
+            }
+            let chain_start_v = idx;
+            let mut chain_edges = 0usize;
+            while step < n_out && !outer_is_axis[(first_axis + step) % n_out] {
+                chain_edges += 1;
+                step += 1;
+            }
+            let chain_end_v = (chain_start_v + chain_edges) % n_out;
+            if chain_edges % 2 == 1 {
+                let pa = outer_poly_pts[chain_start_v];
+                let pb = outer_poly_pts[chain_end_v];
+                let x_lo = pa[0].min(pb[0]);
+                let x_hi = pa[0].max(pb[0]);
+                let y_lo = pa[1].min(pb[1]);
+                let y_hi = pa[1].max(pb[1]);
+                let x_free_iv = (0..xs.len() - 1).find(|&xi| {
+                    (xs[xi] - x_lo).abs() <= 1.8 * tol
+                        && (xs[xi + 1] - x_hi).abs() <= 1.8 * tol
+                        && xs[xi + 1] - xs[xi] > 4.0 * tol
+                        && !horiz_bdy_segs
+                            .iter()
+                            .any(|&(_, h0, h1)| h0 < xs[xi + 1] - 1.5 * tol && h1 > xs[xi] + 1.5 * tol)
+                });
+                if let Some(xi) = x_free_iv {
+                    split_x_mid[xi] = true;
+                } else if let Some(yj) = (0..ys.len() - 1).find(|&yj| {
+                    (ys[yj] - y_lo).abs() <= 1.8 * tol
+                        && (ys[yj + 1] - y_hi).abs() <= 1.8 * tol
+                        && ys[yj + 1] - ys[yj] > 4.0 * tol
+                        && !vert_bdy_segs
+                            .iter()
+                            .any(|&(_, v0, v1)| v0 < ys[yj + 1] - 1.5 * tol && v1 > ys[yj] + 1.5 * tol)
+                }) {
+                    split_y_mid[yj] = true;
+                }
+            }
+        }
+        if split_x_mid.iter().any(|&s| s) {
+            let mut nxs = Vec::with_capacity(xs.len() + 4);
+            for i in 0..xs.len() - 1 {
+                nxs.push(xs[i]);
+                if split_x_mid[i] {
+                    nxs.push(0.5 * (xs[i] + xs[i + 1]));
+                }
+            }
+            nxs.push(*xs.last()?);
+            xs = nxs;
+        }
+        if split_y_mid.iter().any(|&s| s) {
+            let mut nys = Vec::with_capacity(ys.len() + 4);
+            for j in 0..ys.len() - 1 {
+                nys.push(ys[j]);
+                if split_y_mid[j] {
+                    nys.push(0.5 * (ys[j] + ys[j + 1]));
+                }
+            }
+            nys.push(*ys.last()?);
+            ys = nys;
+        }
+    }
+
+    if xs.len() > 85 || ys.len() > 85 {
+        return None;
+    }
+    let nu = xs.len() - 1;
+    let nv = ys.len() - 1;
+    let g_node_key = |gi: usize, gj: usize| -> usize { gi * (nv + 1) + gj };
+    let find_coord = |arr: &[f64], val: f64| -> Option<usize> {
+        arr.iter().position(|&c| (c - val).abs() <= 1.8 * tol)
+    };
+
+    let mut g_vid = vec![vec![NONE; nv + 1]; nu + 1];
+    let mut grid_outer_dir = fx_map::<u64, bool>(n_out * 2);
+    let mut grid_bdy_dir = fx_map::<u64, bool>(n_out * 2 + 32);
+
+    for i in 0..n_out {
+        let u = outer_ccw[i];
+        let v = outer_ccw[(i + 1) % n_out];
+        if outer_is_axis[i] {
+            if let (Some(i0), Some(j0), Some(i1), Some(j1)) = (
+                find_coord(&xs, pts[u][0]),
+                find_coord(&ys, pts[u][1]),
+                find_coord(&xs, pts[v][0]),
+                find_coord(&ys, pts[v][1]),
+            ) {
+                if i0.abs_diff(i1) + j0.abs_diff(j1) == 1
+                    && (g_vid[i0][j0] == NONE || g_vid[i0][j0] == u)
+                    && (g_vid[i1][j1] == NONE || g_vid[i1][j1] == v)
+                {
+                    g_vid[i0][j0] = u;
+                    g_vid[i1][j1] = v;
+                    let dk = dir_edge_u64(g_node_key(i0, j0), g_node_key(i1, j1));
+                    grid_outer_dir.insert(dk, true);
+                    grid_bdy_dir.insert(dk, true);
+                }
+            }
+        }
+    }
+    if grid_outer_dir.len() < 4 {
+        return None;
+    }
+
+    // Identify axis-aligned interior holes (e.g. rectangular lug footprints) that lie 1-to-1 on `(xs, ys)`
+    let mut is_grid_hole = vec![false; holes_cw.len()];
+    for (hi, hcw) in holes_cw.iter().enumerate() {
+        let hn = hcw.len();
+        if hn < 4 {
+            continue;
+        }
+        let mut h_gpos = Vec::with_capacity(hn);
+        let mut ok = true;
+        for &vid in hcw {
+            let (Some(gi), Some(gj)) = (find_coord(&xs, pts[vid][0]), find_coord(&ys, pts[vid][1]))
+            else {
+                ok = false;
+                break;
+            };
+            if g_vid[gi][gj] != NONE && g_vid[gi][gj] != vid {
+                ok = false;
+                break;
+            }
+            if h_gpos.contains(&(gi, gj)) {
+                ok = false;
+                break;
+            }
+            h_gpos.push((gi, gj));
+        }
+        if ok {
+            for k in 0..hn {
+                let (i0, j0) = h_gpos[k];
+                let (i1, j1) = h_gpos[(k + 1) % hn];
+                if i0.abs_diff(i1) + j0.abs_diff(j1) != 1 {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            is_grid_hole[hi] = true;
+            for k in 0..hn {
+                let (i0, j0) = h_gpos[k];
+                let (i1, j1) = h_gpos[(k + 1) % hn];
+                g_vid[i0][j0] = hcw[k];
+                grid_bdy_dir.insert(dir_edge_u64(g_node_key(i0, j0), g_node_key(i1, j1)), true);
+            }
+        }
+    }
+
+    let mut steps: Vec<f64> = Vec::with_capacity(nu + nv);
+    for wx in xs.windows(2) {
+        steps.push(wx[1] - wx[0]);
+    }
+    for wy in ys.windows(2) {
+        steps.push(wy[1] - wy[0]);
+    }
+    steps.sort_by(f64::total_cmp);
+    let step_ref = steps[steps.len() / 2].min(steps[steps.len() / 4] * 1.6);
+    let margin = margin_factor * step_ref;
+
+    let holes_ccw_pts: Vec<Vec<[f64; 2]>> = holes_cw
+        .iter()
+        .map(|hcw| hcw.iter().rev().map(|&id| pts[id]).collect())
+        .collect();
+
+    let pt_poly_dist = |p: [f64; 2], poly: &[[f64; 2]]| -> f64 {
+        let m = poly.len();
+        let mut best_sq = f64::INFINITY;
+        for k in 0..m {
+            let d2 = pt_seg_dist_sq_2d(p, poly[k], poly[(k + 1) % m]);
+            if d2 < best_sq {
+                best_sq = d2;
+            }
+        }
+        best_sq.sqrt()
+    };
+    let seg_crosses_poly = |a0: [f64; 2], a1: [f64; 2], poly: &[[f64; 2]]| -> bool {
+        let m = poly.len();
+        for k in 0..m {
+            if segs_properly_intersect_2d(a0, a1, poly[k], poly[(k + 1) % m]) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut in_domain = vec![vec![false; nv]; nu];
+    let mut active = vec![vec![false; nv]; nu];
+    let bdy_clear = 2.2 * tol;
+
+    for i in 0..nu {
+        let x0 = xs[i];
+        let x1 = xs[i + 1];
+        for j in 0..nv {
+            let y0 = ys[j];
+            let y1 = ys[j + 1];
+            let center = [0.5 * (x0 + x1), 0.5 * (y0 + y1)];
+            if !point_in_poly_2d(center, &outer_poly_pts) {
+                continue;
+            }
+            if holes_ccw_pts.iter().any(|hpoly| point_in_poly_2d(center, hpoly)) {
+                continue;
+            }
+            in_domain[i][j] = true;
+            if pt_poly_dist(center, &outer_poly_pts) <= bdy_clear {
+                continue;
+            }
+
+            let c_nodes = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+
+            // 1. Every cell corner must either be a registered `g_vid` boundary vertex or strictly interior!
+            let mut corners_ok = true;
+            for idx_c in 0..4 {
+                let (ci, cj) = c_nodes[idx_c];
+                if g_vid[ci][cj] == NONE {
+                    let pc = corners[idx_c];
+                    if !point_in_poly_2d(pc, &outer_poly_pts)
+                        || pt_poly_dist(pc, &outer_poly_pts) <= bdy_clear
+                    {
+                        corners_ok = false;
+                        break;
+                    }
+                    for (hi, hpoly) in holes_ccw_pts.iter().enumerate() {
+                        if is_grid_hole[hi]
+                            && (point_in_poly_2d(pc, hpoly) || pt_poly_dist(pc, hpoly) <= bdy_clear)
+                        {
+                            corners_ok = false;
+                            break;
+                        }
+                    }
+                    if !corners_ok {
+                        break;
+                    }
+                }
+            }
+            if !corners_ok {
+                continue;
+            }
+
+            // 2. Every cell side must either match `grid_bdy_dir` 1-to-1 or stay strictly interior!
+            let mut sides_ok = true;
+            for s in 0..4 {
+                let (i0, j0) = c_nodes[s];
+                let (i1, j1) = c_nodes[(s + 1) & 3];
+                let dk = dir_edge_u64(g_node_key(i0, j0), g_node_key(i1, j1));
+                if !grid_bdy_dir.contains_key(&dk) {
+                    let p0 = corners[s];
+                    let p1 = corners[(s + 1) & 3];
+                    let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                    if !point_in_poly_2d(mid, &outer_poly_pts)
+                        || pt_poly_dist(mid, &outer_poly_pts) <= 1.5 * tol
+                        || seg_crosses_poly(p0, p1, &outer_poly_pts)
+                    {
+                        sides_ok = false;
+                        break;
+                    }
+                    for (hi, hpoly) in holes_ccw_pts.iter().enumerate() {
+                        if is_grid_hole[hi]
+                            && (point_in_poly_2d(mid, hpoly)
+                                || pt_poly_dist(mid, hpoly) <= 1.5 * tol
+                                || seg_crosses_poly(p0, p1, hpoly))
+                        {
+                            sides_ok = false;
+                            break;
+                        }
+                    }
+                    if !sides_ok {
+                        break;
+                    }
+                }
+            }
+            if !sides_ok {
+                continue;
+            }
+
+            // 3. Clearance from free interior holes (e.g. circular bolt bores)
+            let mut holes_ok = true;
+            for (hi, hpoly) in holes_ccw_pts.iter().enumerate() {
+                if is_grid_hole[hi] {
+                    continue;
+                }
+                if corners.iter().any(|&c| point_in_poly_2d(c, hpoly))
+                    || point_in_poly_2d(hpoly[0], &corners)
+                    || loop_min_dist_2d(&corners, hpoly) < margin
+                {
+                    holes_ok = false;
+                    break;
+                }
+            }
+            active[i][j] = holes_ok;
+        }
+    }
+
+    let prune_active_islands_and_checkerboards = |act: &mut Vec<Vec<bool>>| {
+        loop {
+            let mut changed = false;
+            let mut ext_reach = vec![vec![false; nv]; nu];
+            let mut bfs = VecDeque::new();
+            for i in 0..nu {
+                for j in 0..nv {
+                    if !act[i][j] {
+                        continue;
+                    }
+                    let c_nodes = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+                    let touches_outer_grid = (0..4).any(|s| {
+                        let (i0, j0) = c_nodes[s];
+                        let (i1, j1) = c_nodes[(s + 1) & 3];
+                        grid_outer_dir.contains_key(&dir_edge_u64(g_node_key(i0, j0), g_node_key(i1, j1)))
+                    });
+                    if touches_outer_grid {
+                        ext_reach[i][j] = true;
+                        bfs.push_back((i, j));
+                    }
+                }
+            }
+            while let Some((ci, cj)) = bfs.pop_front() {
+                for (di, dj) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let ni = ci as isize + di;
+                    let nj = cj as isize + dj;
+                    if ni >= 0 && ni < nu as isize && nj >= 0 && nj < nv as isize {
+                        let (ui, uj) = (ni as usize, nj as usize);
+                        if act[ui][uj] && !ext_reach[ui][uj] {
+                            ext_reach[ui][uj] = true;
+                            bfs.push_back((ui, uj));
+                        }
+                    }
+                }
+            }
+            for i in 0..nu {
+                for j in 0..nv {
+                    if act[i][j] && !ext_reach[i][j] {
+                        act[i][j] = false;
+                        changed = true;
+                    }
+                }
+            }
+            for i in 1..nu {
+                for j in 1..nv {
+                    let a00 = act[i - 1][j - 1];
+                    let a10 = act[i][j - 1];
+                    let a11 = act[i][j];
+                    let a01 = act[i - 1][j];
+                    if a00 && a11 && !a10 && !a01 {
+                        act[i][j] = false;
+                        changed = true;
+                    } else if a10 && a01 && !a00 && !a11 {
+                        act[i][j - 1] = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    };
+
+    // Stabilize active cells via exact signed half-edge homology `d(Omega \ U Q_k) = d(Omega) - sum d(Q_k)`
+    let mut final_virt_coords: Vec<[f64; 2]> = Vec::new();
+    let mut final_tmp_g_vid = g_vid.clone();
+    let mut final_pockets: Option<Vec<(Vec<usize>, Vec<Vec<usize>>)>> = None;
+
+    for _iter in 0..64 {
+        prune_active_islands_and_checkerboards(&mut active);
+        let active_cnt: usize = (0..nu)
+            .map(|i| (0..nv).filter(|&j| active[i][j]).count())
+            .sum();
+        if active_cnt < 4 {
+            return None;
+        }
+
+        let mut tmp_g_vid = g_vid.clone();
+        let mut virt_coords: Vec<[f64; 2]> = Vec::new();
+        for (i, act_col) in active.iter().enumerate() {
+            for (j, &is_act) in act_col.iter().enumerate() {
+                if !is_act {
+                    continue;
+                }
+                for &(ci, cj) in &[(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                    if tmp_g_vid[ci][cj] == NONE {
+                        let vid = pts.len() + virt_coords.len();
+                        virt_coords.push([xs[ci], ys[cj]]);
+                        tmp_g_vid[ci][cj] = vid;
+                    }
+                }
+            }
+        }
+        let coord_of = |vid: usize| -> [f64; 2] {
+            if vid < pts.len() {
+                pts[vid]
+            } else {
+                virt_coords[vid - pts.len()]
+            }
+        };
+
+        let mut he_net = fx_map::<u64, i32>(n_out + active_cnt * 4 + 32);
+        let mut add_he = |u: usize, v: usize| {
+            let rev = dir_edge_u64(v, u);
+            if let Some(rc) = he_net.get_mut(&rev) {
+                if *rc > 0 {
+                    *rc -= 1;
+                    return;
+                }
+            }
+            *he_net.entry(dir_edge_u64(u, v)).or_insert(0) += 1;
+        };
+
+        for k in 0..n_out {
+            add_he(outer_ccw[k], outer_ccw[(k + 1) % n_out]);
+        }
+        for (hi, hcw) in holes_cw.iter().enumerate() {
+            if is_grid_hole[hi] {
+                for k in 0..hcw.len() {
+                    add_he(hcw[k], hcw[(k + 1) % hcw.len()]);
+                }
+            }
+        }
+        for (i, act_col) in active.iter().enumerate() {
+            for (j, &is_act) in act_col.iter().enumerate() {
+                if !is_act {
+                    continue;
+                }
+                let q = [
+                    tmp_g_vid[i][j],
+                    tmp_g_vid[i + 1][j],
+                    tmp_g_vid[i + 1][j + 1],
+                    tmp_g_vid[i][j + 1],
+                ];
+                for s in 0..4 {
+                    add_he(q[(s + 1) & 3], q[s]);
+                }
+            }
+        }
+
+        let mut out_adj = fx_map::<usize, Vec<usize>>(n_out + virt_coords.len());
+        let mut in_deg = fx_map::<usize, usize>(n_out + virt_coords.len());
+        for (&he, &cnt) in &he_net {
+            if cnt <= 0 {
+                continue;
+            }
+            if cnt > 1 {
+                return None;
+            }
+            let u = (he >> 32) as usize;
+            let v = (he & 0xFFFF_FFFF) as usize;
+            out_adj.entry(u).or_default().push(v);
+            *in_deg.entry(v).or_insert(0) += 1;
+        }
+
+        // Resolve any pinch vertex (`out_deg > 1`) by deactivating an adjacent active cell!
+        let mut pinch_v = None;
+        for (&u, outs) in &out_adj {
+            if outs.len() != in_deg.get(&u).copied().unwrap_or(0) {
+                return None;
+            }
+            if outs.len() > 1 && pinch_v.is_none_or(|prev| u < prev) {
+                pinch_v = Some(u);
+            }
+        }
+        if let Some(pv) = pinch_v {
+            let mut deactivated = false;
+            'pinch_scan: for i in 0..nu {
+                for j in 0..nv {
+                    if active[i][j]
+                        && [
+                            tmp_g_vid[i][j],
+                            tmp_g_vid[i + 1][j],
+                            tmp_g_vid[i + 1][j + 1],
+                            tmp_g_vid[i][j + 1],
+                        ]
+                        .contains(&pv)
+                    {
+                        active[i][j] = false;
+                        deactivated = true;
+                        break 'pinch_scan;
+                    }
+                }
+            }
+            if !deactivated {
+                return None;
+            }
+            continue;
+        }
+
+        // Trace disjoint simple directed boundary loops
+        let mut start_keys: Vec<usize> = out_adj.keys().copied().collect();
+        start_keys.sort_unstable();
+        let mut visited_v = fx_map::<usize, bool>(start_keys.len());
+        let mut outer_loops: Vec<(Vec<usize>, Vec<[f64; 2]>, f64)> = Vec::new();
+        let mut inner_holes: Vec<Vec<usize>> = Vec::new();
+
+        for s_v in start_keys {
+            if visited_v.contains_key(&s_v) {
+                continue;
+            }
+            let mut cyc = Vec::new();
+            let mut cur = s_v;
+            while !visited_v.contains_key(&cur) {
+                visited_v.insert(cur, true);
+                cyc.push(cur);
+                cur = out_adj.get(&cur)?.first().copied()?;
+            }
+            if cur != s_v || cyc.len() < 3 {
+                return None;
+            }
+            let cyc_pts: Vec<[f64; 2]> = cyc.iter().map(|&id| coord_of(id)).collect();
+            let area = signed_poly_area_2d(&cyc_pts);
+            if area > 1e-12 {
+                outer_loops.push((cyc, cyc_pts, area));
+            } else if area < -1e-12 {
+                inner_holes.push(cyc);
+            } else {
+                return None;
+            }
+        }
+        for (hi, hcw) in holes_cw.iter().enumerate() {
+            if !is_grid_hole[hi] {
+                inner_holes.push(hcw.clone());
+            }
+        }
+
+        // Assign each CW inner hole loop to the tightest containing CCW `p_outer`
+        let mut pocket_holes: Vec<Vec<Vec<usize>>> = vec![Vec::new(); outer_loops.len()];
+        for hlp in inner_holes {
+            let sample = coord_of(hlp[0]);
+            let mut best_pi = None;
+            let mut best_area = f64::INFINITY;
+            for (pi, (_, p_pts, p_area)) in outer_loops.iter().enumerate() {
+                if *p_area < best_area && point_in_poly_2d(sample, p_pts) {
+                    best_area = *p_area;
+                    best_pi = Some(pi);
+                }
+            }
+            let pi = best_pi?;
+            pocket_holes[pi].push(hlp);
+        }
+
+        let odd_pis: Vec<usize> = (0..outer_loops.len())
+            .filter(|&pi| {
+                let bdy_sum = outer_loops[pi].0.len()
+                    + pocket_holes[pi].iter().map(Vec::len).sum::<usize>();
+                !bdy_sum.is_multiple_of(2)
+            })
+            .collect();
+
+        if odd_pis.is_empty() {
+            final_virt_coords = virt_coords;
+            final_tmp_g_vid = tmp_g_vid;
+            final_pockets = Some(
+                outer_loops
+                    .into_iter()
+                    .zip(pocket_holes)
+                    .map(|((po, _, _), ph)| (po, ph))
+                    .collect(),
+            );
+            break;
+        }
+        if odd_pis.len() == 1 {
+            return None;
+        }
+
+        // Fallback odd-pocket pairing: merge `odd_pis[0]` with the nearest `odd_pis[1..]` via BFS over `in_domain`
+        let pocket_touch_cells = |pi: usize| -> Vec<(usize, usize)> {
+            let mut vset = fx_map::<usize, bool>(outer_loops[pi].0.len());
+            for &v in &outer_loops[pi].0 {
+                vset.insert(v, true);
+            }
+            let mut seeds = Vec::new();
+            for i in 0..nu {
+                for j in 0..nv {
+                    if in_domain[i][j]
+                        && [
+                            tmp_g_vid[i][j],
+                            tmp_g_vid[i + 1][j],
+                            tmp_g_vid[i + 1][j + 1],
+                            tmp_g_vid[i][j + 1],
+                        ]
+                        .iter()
+                        .any(|v| vset.contains_key(v))
+                    {
+                        seeds.push((i, j));
+                    }
+                }
+            }
+            seeds
+        };
+        let src_seeds = pocket_touch_cells(odd_pis[0]);
+        let mut dst_cell = vec![vec![false; nv]; nu];
+        for &opi in &odd_pis[1..] {
+            for (ci, cj) in pocket_touch_cells(opi) {
+                dst_cell[ci][cj] = true;
+            }
+        }
+        if src_seeds.is_empty() {
+            return None;
+        }
+        let mut parent = vec![vec![(NONE, NONE); nv]; nu];
+        let mut q = VecDeque::new();
+        for &(si, sj) in &src_seeds {
+            parent[si][sj] = (si, sj);
+            q.push_back((si, sj));
+        }
+        let mut hit = None;
+        while let Some((ci, cj)) = q.pop_front() {
+            if dst_cell[ci][cj] {
+                hit = Some((ci, cj));
+                break;
+            }
+            for (di, dj) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let ni = ci as isize + di;
+                let nj = cj as isize + dj;
+                if ni >= 0 && ni < nu as isize && nj >= 0 && nj < nv as isize {
+                    let (ui, uj) = (ni as usize, nj as usize);
+                    if in_domain[ui][uj] && parent[ui][uj].0 == NONE {
+                        parent[ui][uj] = (ci, cj);
+                        q.push_back((ui, uj));
+                    }
+                }
+            }
+        }
+        let mut cur_c = hit?;
+        let mut deactivated_any = false;
+        loop {
+            if active[cur_c.0][cur_c.1] {
+                active[cur_c.0][cur_c.1] = false;
+                deactivated_any = true;
+            }
+            let p = parent[cur_c.0][cur_c.1];
+            if p == cur_c {
+                break;
+            }
+            cur_c = p;
+        }
+        if !deactivated_any {
+            return None;
+        }
+    }
+
+    let pockets = final_pockets?;
+    pts.extend_from_slice(&final_virt_coords);
+    for i in 0..nu {
+        for j in 0..nv {
+            if active[i][j] {
+                quads_out.push([
+                    final_tmp_g_vid[i][j],
+                    final_tmp_g_vid[i + 1][j],
+                    final_tmp_g_vid[i + 1][j + 1],
+                    final_tmp_g_vid[i][j + 1],
                 ]);
             }
         }

@@ -210,6 +210,15 @@ pub fn quadrify_retopo(mesh: &mut Mesh, opts: QuadOptions) -> QuadReport {
     if mesh.tris.len() < 2 {
         return quadrify_mesh(mesh, opts);
     }
+    let part_ids = mesh.used_part_ids();
+    if part_ids.len() > 1
+        && mesh
+            .tri_part
+            .iter()
+            .all(|&pi| (pi as usize) < mesh.part_names.len())
+    {
+        return quadrify_retopo_multipart(mesh, opts, &part_ids);
+    }
 
     if mesh.has_uvs() && !has_nontrivial_uvs(mesh) {
         mesh.uvs.clear();
@@ -415,6 +424,135 @@ pub fn quadrify_retopo(mesh: &mut Mesh, opts: QuadOptions) -> QuadReport {
 
     mesh.source_quads = qr.quads.iter().map(|q| q.src_tris).collect();
     qr
+}
+
+/// Run `quadrify_retopo` independently on each rigid part (`mesh.tri_part`) so separate parts
+/// calibrate local feature scales independently and one part's fallback never triggers `4x` global
+/// `subdivide_to_all_quads` across sibling parts in an assembly.
+fn quadrify_retopo_multipart(mesh: &mut Mesh, opts: QuadOptions, part_ids: &[u16]) -> QuadReport {
+    let had_colors = mesh.has_colors();
+    let had_mats = mesh.has_materials();
+
+    let mut sub_entries: Vec<(u16, Mesh, f64)> = Vec::with_capacity(part_ids.len());
+    let mut total_area = 0.0_f64;
+    for &pid in part_ids {
+        let sub = mesh.extract_part_mesh(pid);
+        let area = sub.stats().surface_area.max(0.0);
+        total_area += area;
+        sub_entries.push((pid, sub, area));
+    }
+
+    let mut all_verts = Vec::with_capacity(mesh.verts.len());
+    let mut all_colors = if had_colors {
+        Vec::with_capacity(mesh.verts.len())
+    } else {
+        Vec::new()
+    };
+    let mut all_tris = Vec::with_capacity(mesh.tris.len());
+    let mut all_uvs = Vec::new();
+    let mut keep_uvs = true;
+    let mut all_tri_mat = if had_mats {
+        Vec::with_capacity(mesh.tris.len())
+    } else {
+        Vec::new()
+    };
+    let mut all_tri_part = Vec::with_capacity(mesh.tris.len());
+    let mut all_surfaces = Vec::new();
+    let mut all_tri_surface = Vec::with_capacity(mesh.tris.len());
+    let mut all_source_quads = Vec::new();
+    let mut all_quads = Vec::new();
+    let mut all_residual = Vec::new();
+
+    for (pid, mut sub, area) in sub_entries {
+        if sub.tris.is_empty() {
+            continue;
+        }
+        let mut sub_opts = opts;
+        if opts.quad_size.is_none() {
+            if let Some(tq) = opts.target_quads.filter(|&q| q >= 6) {
+                if total_area > 1e-12 {
+                    let share = ((tq as f64) * (area / total_area)).round().max(6.0) as usize;
+                    sub_opts.target_quads = Some(share);
+                }
+            }
+        }
+
+        let sub_qr = quadrify_retopo(&mut sub, sub_opts);
+        let v_off = all_verts.len();
+        let t_off = all_tris.len();
+
+        all_verts.extend_from_slice(&sub.verts);
+        if had_colors {
+            if sub.has_colors() {
+                all_colors.extend_from_slice(&sub.colors);
+            } else {
+                all_colors.resize(all_verts.len(), [1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+        for &[a, b, c] in &sub.tris {
+            all_tris.push([a + v_off, b + v_off, c + v_off]);
+        }
+        if keep_uvs && sub.has_uvs() {
+            all_uvs.extend_from_slice(&sub.uvs);
+        } else {
+            keep_uvs = false;
+            all_uvs.clear();
+        }
+        if had_mats {
+            if sub.has_materials() {
+                all_tri_mat.extend_from_slice(&sub.tri_mat);
+            } else {
+                all_tri_mat.resize(all_tris.len(), 0);
+            }
+        }
+        all_tri_part.resize(all_tris.len(), pid);
+
+        if sub.has_surfaces() && all_surfaces.len() + sub.surfaces.len() <= u16::MAX as usize {
+            let s_off = all_surfaces.len() as u16;
+            all_surfaces.extend_from_slice(&sub.surfaces);
+            for &sr_opt in &sub.tri_surface {
+                all_tri_surface.push(sr_opt.map(|sr| SurfaceRef::new(sr.id + s_off, sr.same_sense)));
+            }
+        } else {
+            all_tri_surface.resize(all_tris.len(), None);
+        }
+
+        for mut q in sub_qr.quads {
+            for v in &mut q.verts {
+                *v += v_off;
+            }
+            q.src_tris[0] += t_off;
+            q.src_tris[1] += t_off;
+            for (ti, _) in &mut q.uv_corners {
+                *ti += t_off;
+            }
+            q.part = Some(pid);
+            all_source_quads.push(q.src_tris);
+            all_quads.push(q);
+        }
+        for rt in sub_qr.residual_tris {
+            all_residual.push(rt + t_off);
+        }
+    }
+
+    if all_surfaces.is_empty() {
+        all_tri_surface.clear();
+    }
+    if !keep_uvs || all_uvs.len() != all_tris.len() {
+        all_uvs.clear();
+    }
+
+    mesh.verts = all_verts;
+    mesh.tris = all_tris;
+    mesh.uvs = all_uvs;
+    mesh.colors = all_colors;
+    mesh.tri_mat = all_tri_mat;
+    mesh.tri_part = all_tri_part;
+    mesh.surfaces = all_surfaces;
+    mesh.tri_surface = all_tri_surface;
+    mesh.source_quads = all_source_quads;
+
+    rebuild_quad_report(mesh, all_quads, all_residual, opts.max_angle_deg)
 }
 
 /// Preserve high-simplicity (`S_l >= 0.95`) structured `(u, v)` quad mantles on imported sweeps,

@@ -41,17 +41,21 @@ pub(crate) fn is_straight_curved_ruling(
         return false;
     }
     let dir = seg / len;
-    let tol = 1e-5 * diag.max(1e-6);
+    let base_tol = 1e-4 * diag.max(1e-6);
     match *surf {
         AnalyticSurface::Plane { .. } => true,
-        AnalyticSurface::Cylinder { axis, .. } => {
+        AnalyticSurface::Cylinder { axis, radius, .. } => {
+            // Allow chord-sagitta offset of discretized polygonal cylinders (`>= 12` facets: `R * (1 - cos(pi/12)) ~ 0.034 * R`)
+            let cyl_tol = (0.045 * radius.abs()).max(base_tol);
             dir.dot(axis.norm()).abs() >= 0.9995
-                && surf.signed_distance((p0 + p1) * 0.5).abs() <= tol
+                && surf.signed_distance((p0 + p1) * 0.5).abs() <= cyl_tol
         }
-        AnalyticSurface::Cone { .. } => {
-            surf.signed_distance((p0 + p1) * 0.5).abs() <= tol
-                && surf.signed_distance(p0 * 0.75 + p1 * 0.25).abs() <= tol
-                && surf.signed_distance(p0 * 0.25 + p1 * 0.75).abs() <= tol
+        AnalyticSurface::Cone { base_radius, .. } => {
+            let cone_tol = (0.045 * base_radius.abs()).max(base_tol);
+            let d0 = surf.signed_distance(p0);
+            let dm = surf.signed_distance((p0 + p1) * 0.5);
+            let d1 = surf.signed_distance(p1);
+            dm.abs() <= cone_tol && (dm - 0.5 * (d0 + d1)).abs() <= base_tol
         }
         AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. } => false,
     }
@@ -77,21 +81,25 @@ pub(crate) fn suggest_curved_ruling_splits<H: BuildHasher>(
     let Some(loops) = extract_patch_boundary_loops(tris, comp) else {
         return Vec::new();
     };
-    if loops.len() != 1 || loops[0].len() < 4 {
+    if !loops.iter().any(|lp| lp.len() >= 4) {
         return Vec::new();
     }
-    let lp = &loops[0];
     let mut arc_chords = Vec::new();
     let mut rulings = Vec::new();
-    for i in 0..lp.len() {
-        let u = lp[i];
-        let v = lp[(i + 1) % lp.len()];
-        let key = edge_key_u64(u, v);
-        let len = (verts[v] - verts[u]).len();
-        if curved_locked.contains_key(&key) {
-            arc_chords.push(len);
-        } else {
-            rulings.push((key, len));
+    for lp in &loops {
+        if lp.len() < 3 {
+            continue;
+        }
+        for i in 0..lp.len() {
+            let u = lp[i];
+            let v = lp[(i + 1) % lp.len()];
+            let key = edge_key_u64(u, v);
+            let len = (verts[v] - verts[u]).len();
+            if curved_locked.contains_key(&key) {
+                arc_chords.push(len);
+            } else if is_straight_curved_ruling(surf, verts[u], verts[v], diag) {
+                rulings.push((key, len));
+            }
         }
     }
     if rulings.is_empty() {
@@ -3676,6 +3684,7 @@ fn pave_cylinder_or_cone_patch(
             diag,
             has_colors,
             sample_col,
+            target_h,
         ) {
             return Some(quads);
         }
@@ -3938,6 +3947,7 @@ fn pave_cross_drilled_360_band(
     diag: f64,
     has_colors: bool,
     sample_col: [f32; 4],
+    target_h: Option<f64>,
 ) -> Option<Vec<[usize; 4]>> {
     let tau = std::f64::consts::TAU;
     let cyl_tzr = |p: Vec3| -> (f64, f64, f64) {
@@ -3994,7 +4004,10 @@ fn pave_cross_drilled_360_band(
     }
     let h_circ = tau * r_mid / (m as f64);
     let dz_span = *z_top - *z_bot;
-    let kz_raw = (dz_span / h_circ.max(diag / 24.0)).round().clamp(4.0, 40.0) as usize;
+    let h_ax = target_h
+        .unwrap_or_else(|| h_circ.max(diag / 24.0))
+        .max(dz_span / 40.0);
+    let kz_raw = (dz_span / h_ax).round().clamp(4.0, 40.0) as usize;
     let kz = (kz_raw + (kz_raw & 1)).clamp(4, 40);
     let dth_col = tau / (m as f64);
     let dz_row = dz_span / (kz as f64);
@@ -4028,14 +4041,29 @@ fn pave_cross_drilled_360_band(
     let mut windows = Vec::with_capacity(hole_loops.len());
 
     for hlp in &hole_loops {
-        let mut cs = 0.0_f64;
-        let mut sn = 0.0_f64;
-        for &vi in hlp {
-            let (th, _, _) = cyl_tzr(mesh.verts[vi]);
-            cs += th.cos();
-            sn += th.sin();
+        let mut ths: Vec<f64> = hlp.iter().map(|&vi| cyl_tzr(mesh.verts[vi]).0).collect();
+        ths.sort_by(f64::total_cmp);
+        let mut max_gap = -1.0_f64;
+        let mut gap_mid = 0.0_f64;
+        for i in 0..ths.len() {
+            let a = ths[i];
+            let b = if i + 1 < ths.len() {
+                ths[i + 1]
+            } else {
+                ths[0] + tau
+            };
+            let gap = b - a;
+            if gap > max_gap {
+                max_gap = gap;
+                gap_mid = a + 0.5 * gap;
+            }
         }
-        let th_c = sn.atan2(cs);
+        // Place `th_c` diametrically opposite the widest empty angular ridge so even wide
+        // (`> 180 deg`) lug-saddle cutouts never cross the `±pi` branch cut!
+        if max_gap <= 2.1 * dth_col {
+            return None;
+        }
+        let th_c = wrap_pi(gap_mid + std::f64::consts::PI);
         let mut u_min = f64::INFINITY;
         let mut u_max = f64::NEG_INFINITY;
         let mut hz_min = f64::INFINITY;
@@ -4048,7 +4076,7 @@ fn pave_cross_drilled_360_band(
             hz_min = hz_min.min(z);
             hz_max = hz_max.max(z);
         }
-        if u_max - u_min >= std::f64::consts::PI * 0.9 {
+        if u_max - u_min >= tau - 2.1 * dth_col {
             return None;
         }
         let pad_th = 0.28 * dth_col;
@@ -4058,7 +4086,7 @@ fn pave_cross_drilled_360_band(
         let span_th = (u_max - u_min) + 2.0 * pad_th;
         // trace exact covered columns starting from `c0`
         let c0_th = th_base + (c0 as f64) * dth_col;
-        let end_off = wrap_pi((th_c + u_max + pad_th) - c0_th).max(span_th);
+        let end_off = ((th_c + u_max + pad_th) - c0_th).rem_euclid(tau).max(span_th);
         let dc = ((end_off / dth_col).ceil() as usize).clamp(2, m - 2);
 
         let r0 = (((hz_min - pad_z - *z_bot) / dz_row).floor().max(0.0) as usize).min(kz - 2);
