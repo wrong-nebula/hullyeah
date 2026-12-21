@@ -12,33 +12,41 @@ use hullyeah_core::form::{
     audit_mesh, fair_mesh, stabilize_mesh, AuditOptions, FairOptions, StabilizeOptions,
 };
 use hullyeah_core::hull::{decompose_convex_hulls, decompose_convex_hulls_per_part};
-use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_stl};
+use hullyeah_core::io::{detect_mesh_format, parse_glb, parse_obj, parse_ply, parse_stl};
 use hullyeah_core::local::{local_remesh, LocalRemeshOptions, LocalSelection};
 use hullyeah_core::math::Vec3;
-use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
 #[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
+use hullyeah_core::mesh::{generate_scan_fixture, AssetState, MeshStats};
 use hullyeah_core::physics::compute_physics_report;
 use hullyeah_core::quad::{quadrify_retopo, QuadOptions};
 use hullyeah_core::remesh::remesh_isotropic;
-use hullyeah_core::subdiv::{subdivide_loop, SubdivOptions};
 use hullyeah_core::repair::{
     decimate_qem, fill_holes, fix_normals, normalize, prune_components_ex, reorient_up,
     repair_non_manifold, rotate_euler, weld_ex,
 };
-use hullyeah_core::uv::unwrap_and_pack_uvs;
+use hullyeah_core::subdiv::{subdivide_loop, SubdivOptions};
+use hullyeah_core::uv::unwrap_and_pack_quad_uvs;
 use hullyeah_core::voxel::voxel_remesh;
 
 const MAX_HISTORY: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_timer() -> Instant { Instant::now() }
+fn start_timer() -> Instant {
+    Instant::now()
+}
 #[cfg(not(target_arch = "wasm32"))]
-fn elapsed_ms(t0: Instant) -> f64 { t0.elapsed().as_secs_f64() * 1000.0 }
+fn elapsed_ms(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1000.0
+}
 #[cfg(target_arch = "wasm32")]
-fn start_timer() -> () { () }
+fn start_timer() -> () {
+    ()
+}
 #[cfg(target_arch = "wasm32")]
-fn elapsed_ms(_: ()) -> f64 { 0.0 }
+fn elapsed_ms(_: ()) -> f64 {
+    0.0
+}
 
 #[derive(Debug, Clone)]
 pub struct EvalOutcome {
@@ -59,7 +67,9 @@ pub fn unit_to_meters(unit: &str) -> Result<f64, String> {
         "um" | "µm" | "micron" | "microns" => Ok(1e-6),
         "in" | "inch" | "inches" => Ok(0.0254),
         "ft" | "foot" | "feet" => Ok(0.3048),
-        other => Err(format!("unknown unit '{other}' (expected m, cm, mm, um, in, or ft)")),
+        other => Err(format!(
+            "unknown unit '{other}' (expected m, cm, mm, um, in, or ft)"
+        )),
     }
 }
 
@@ -71,10 +81,13 @@ pub fn scale_asset_uniform(asset: &mut AssetState, s: f64) {
     for v in &mut asset.mesh.verts {
         *v = *v * s;
     }
+    asset.mesh.scale_surfaces_uniform(s);
     if let Some(ref mut hm) = asset.high_mesh {
-        for v in &mut Arc::make_mut(hm).verts {
+        let hm_mut = Arc::make_mut(hm);
+        for v in &mut hm_mut.verts {
             *v = *v * s;
         }
+        hm_mut.scale_surfaces_uniform(s);
     }
     if !asset.lods.is_empty() {
         let lods = Arc::make_mut(&mut asset.lods);
@@ -131,19 +144,27 @@ impl Session {
         let norm_ext = ext.trim_start_matches('.').to_ascii_lowercase();
         let resolved = if norm_ext.is_empty() || norm_ext == "auto" {
             detect_mesh_format(bytes)
-                .ok_or_else(|| "could not auto-detect mesh format from bytes (pass --in-fmt glb|obj|stl)".to_string())?
+                .ok_or_else(|| {
+                    "could not auto-detect mesh format from bytes (pass --in-fmt glb|obj|stl)"
+                        .to_string()
+                })?
                 .to_string()
         } else {
             norm_ext
         };
         let m = match resolved.as_str() {
             "glb" => parse_glb(bytes, name)?,
+            "ply" => parse_ply(bytes, name)?,
             "stl" => parse_stl(bytes, name)?,
             "obj" => {
                 let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in OBJ")?;
                 parse_obj(s, name)?
             }
-            other => return Err(format!("unsupported input mesh format '{other}' (use .glb, .obj, or .stl)")),
+            other => {
+                return Err(format!(
+                    "unsupported input mesh format '{other}' (use .glb, .ply, .obj, or .stl)"
+                ))
+            }
         };
         let prev = Arc::clone(&self.asset);
         self.push_history(prev);
@@ -166,7 +187,8 @@ impl Session {
 
     /// O(1) copy-on-write checkpoint (Arc pointer clone).
     pub fn checkpoint(&mut self, tag: &str) {
-        self.checkpoints.insert(tag.to_string(), Arc::clone(&self.asset));
+        self.checkpoints
+            .insert(tag.to_string(), Arc::clone(&self.asset));
     }
 
     /// O(1) copy-on-write rollback to a named checkpoint.
@@ -184,7 +206,10 @@ impl Session {
 
     /// O(1) copy-on-write undo of the previous mutation.
     pub fn undo(&mut self) -> Result<(), String> {
-        let prev = self.history.pop_back().ok_or_else(|| "nothing to undo".to_string())?;
+        let prev = self
+            .history
+            .pop_back()
+            .ok_or_else(|| "nothing to undo".to_string())?;
         self.asset = prev;
         Ok(())
     }
@@ -216,7 +241,9 @@ impl Session {
 
         for (line_no, raw) in join_pipe_statements(script) {
             let stmt = raw.trim();
-            if stmt.is_empty() { continue; }
+            if stmt.is_empty() {
+                continue;
+            }
             if let Some(expr) = parse_assert_clause(stmt) {
                 asserts.push(expr);
                 continue;
@@ -247,25 +274,42 @@ impl Session {
             self.push_history(snapshot);
             self.asset = Arc::new(work);
         }
-        EvalOutcome { ok, contract_failed, elapsed_ms: ms, summary, json, errors }
+        EvalOutcome {
+            ok,
+            contract_failed,
+            elapsed_ms: ms,
+            summary,
+            json,
+            errors,
+        }
     }
 }
 
-fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &str) -> Result<(), String> {
+fn check_assert(
+    asset: &mut AssetState,
+    st: &hullyeah_core::mesh::MeshStats,
+    expr: &str,
+) -> Result<(), String> {
     let compact = expr.replace(' ', "");
     match compact.as_str() {
         "watertight" | "watertight==true" | "wt==ok" => {
             if !st.watertight {
                 return Err(format!(
                     "assert watertight failed: B={} NM={} WC={} degen={}",
-                    st.boundary_edges, st.non_manifold_edges, st.winding_conflicts, st.degenerate_tris
+                    st.boundary_edges,
+                    st.non_manifold_edges,
+                    st.winding_conflicts,
+                    st.degenerate_tris
                 ));
             }
             return Ok(());
         }
         "grounded" | "grounded==true" => {
             if !st.grounded {
-                return Err(format!("assert grounded failed: min.z={:.4}m", st.bbox.min.z));
+                return Err(format!(
+                    "assert grounded failed: min.z={:.4}m",
+                    st.bbox.min.z
+                ));
             }
             return Ok(());
         }
@@ -298,7 +342,9 @@ fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, exp
     } else {
         return Err(format!("unsupported assert expression '{expr}'"));
     };
-    let rhs: f64 = rhs_s.parse().map_err(|_| format!("expected numeric rhs in assert '{expr}'"))?;
+    let rhs: f64 = rhs_s
+        .parse()
+        .map_err(|_| format!("expected numeric rhs in assert '{expr}'"))?;
 
     let val = match lhs {
         "tris" | "faces" => st.tris as f64,
@@ -312,16 +358,29 @@ fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, exp
         "zf_pct" | "zero_face_pct" => st.zero_face_pct,
         "zero_faces" => st.zero_area_tris as f64,
         "height" => st.bbox.size().z,
-        "hulls" => asset.hull_report.as_ref().map_or(0.0, |h| h.hulls.len() as f64),
-        "max_hull_verts" => asset.hull_report.as_ref().map_or(0.0, |h| h.max_verts_per_hull as f64),
-        "concavity" => asset.hull_report.as_ref().map_or(1.0, |h| h.concavity_ratio),
+        "hulls" => asset
+            .hull_report
+            .as_ref()
+            .map_or(0.0, |h| h.hulls.len() as f64),
+        "max_hull_verts" => asset
+            .hull_report
+            .as_ref()
+            .map_or(0.0, |h| h.max_verts_per_hull as f64),
+        "concavity" => asset
+            .hull_report
+            .as_ref()
+            .map_or(1.0, |h| h.concavity_ratio),
         "uv_coverage" => asset.uv_report.as_ref().map_or(0.0, |u| u.coverage),
         "uv_charts" => asset.uv_report.as_ref().map_or(0.0, |u| u.charts as f64),
         "texel_cv" => asset.uv_report.as_ref().map_or(1.0, |u| u.texel_cv),
+        "omega_p95_deg" => asset.uv_report.as_ref().map_or(180.0, |u| u.omega_p95_deg),
         "mean_ao" => asset.bake_report.as_ref().map_or(0.0, |b| b.mean_ao),
         "lods" => asset.lods.len() as f64,
         "materials" | "mats" => asset.mesh.used_material_count() as f64,
-        "parts" => asset.mesh.used_part_count().max(usize::from(!asset.mesh.tris.is_empty())) as f64,
+        "parts" => asset
+            .mesh
+            .used_part_count()
+            .max(usize::from(!asset.mesh.tris.is_empty())) as f64,
         "mass" => asset
             .physics_report
             .as_ref()
@@ -411,13 +470,59 @@ fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, exp
                 .get_or_insert_with(|| Arc::new(audit_mesh(&asset.mesh, AuditOptions::default())));
             ar.sym_err
         }
-        "quads" => asset.quad_report.as_ref().map_or(0.0, |q| q.quads.len() as f64),
+        "quads" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.quads.len() as f64),
         "quad_ratio" => asset.quad_report.as_ref().map_or(0.0, |q| q.quad_tri_ratio),
-        "quad_face_ratio" => asset.quad_report.as_ref().map_or(0.0, |q| q.quad_face_ratio),
-        "quad_ang_out" => asset.quad_report.as_ref().map_or(100.0, |q| q.angle_outliers_pct),
-        "interface_completeness" | "ic" => asset.local_report.as_ref().map_or(100.0, |l| l.interface_completeness_pct),
-        "protected_faces" => asset.local_report.as_ref().map_or(0.0, |l| l.protected_faces as f64),
-        "local_defects" => asset.local_report.as_ref().map_or(0.0, |l| l.defects_after as f64),
+        "quad_face_ratio" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.quad_face_ratio),
+        "quad_ang_out" => asset
+            .quad_report
+            .as_ref()
+            .map_or(100.0, |q| q.angle_outliers_pct),
+        "sl" | "loop_simplicity" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.loop_simplicity),
+        "sfl" | "face_loop_simplicity" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.face_loop_simplicity),
+        "sel" | "edge_loop_simplicity" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.edge_loop_simplicity),
+        "quad_charts" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.chart_count as f64),
+        "quad_irreg" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.irregular_verts as f64),
+        "scaled_jacobian" | "sj_mean" => asset
+            .quad_report
+            .as_ref()
+            .map_or(0.0, |q| q.scaled_jacobian_mean),
+        "sj_min" => asset
+            .quad_report
+            .as_ref()
+            .map_or(-1.0, |q| q.scaled_jacobian_min),
+        "interface_completeness" | "ic" => asset
+            .local_report
+            .as_ref()
+            .map_or(100.0, |l| l.interface_completeness_pct),
+        "protected_faces" => asset
+            .local_report
+            .as_ref()
+            .map_or(0.0, |l| l.protected_faces as f64),
+        "local_defects" => asset
+            .local_report
+            .as_ref()
+            .map_or(0.0, |l| l.defects_after as f64),
         other => return Err(format!("unknown assert metric '{other}'")),
     };
 
@@ -435,7 +540,14 @@ fn check_assert(asset: &mut AssetState, st: &hullyeah_core::mesh::MeshStats, exp
     Ok(())
 }
 
-fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshStats, prev_tris: usize, errors: &[String]) -> String {
+fn format_summary_with_stats(
+    ok: bool,
+    ms: f64,
+    asset: &AssetState,
+    st: &MeshStats,
+    prev_tris: usize,
+    errors: &[String],
+) -> String {
     let status = if ok { "OK" } else { "ROLLBACK" };
     let dt = st.tris as isize - prev_tris as isize;
     let sz = st.bbox.size();
@@ -443,7 +555,14 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
     let genus = st.genus.map(|g| format!(" g={g}")).unwrap_or_default();
     let mut out = format!(
         "{status} [{ms:.2}ms] asset={} V={} F={} ({:+}) WT={wt} B={} NM={} WC={} C={}{genus}\n",
-        asset.mesh.name, st.verts, st.tris, dt, st.boundary_edges, st.non_manifold_edges, st.winding_conflicts, st.components
+        asset.mesh.name,
+        st.verts,
+        st.tris,
+        dt,
+        st.boundary_edges,
+        st.non_manifold_edges,
+        st.winding_conflicts,
+        st.components
     );
     out.push_str(&format!(
         "topo: val_irr={:.3} sl_1k={:.2} small_loops={} zf={:.2}%\n",
@@ -455,8 +574,12 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
     ));
     if let Some(ref uv) = asset.uv_report {
         out.push_str(&format!(
-            "uv: charts={} coverage={:.1}% overlap={} texel_cv={:.2}\n",
-            uv.charts, uv.coverage * 100.0, uv.overlapping_charts, uv.texel_cv
+            "uv: charts={} coverage={:.1}% overlap={} texel_cv={:.2} omega_p95={:.1}deg\n",
+            uv.charts,
+            uv.coverage * 100.0,
+            uv.overlapping_charts,
+            uv.texel_cv,
+            uv.omega_p95_deg
         ));
     }
     if asset.mesh.used_part_count() > 1 {
@@ -466,7 +589,11 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
             .into_iter()
             .filter_map(|pid| asset.mesh.part_names.get(pid as usize).map(|s| s.as_str()))
             .collect();
-        out.push_str(&format!("parts: count={} [{}]\n", pnames.len(), pnames.join(", ")));
+        out.push_str(&format!(
+            "parts: count={} [{}]\n",
+            pnames.len(),
+            pnames.join(", ")
+        ));
     }
     if asset.mesh.has_materials() {
         let mut names: Vec<&str> = Vec::new();
@@ -480,7 +607,11 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
         ));
     }
     if let Some(ref br) = asset.bake_report {
-        let alb_s = if br.albedo_png.is_some() { " albedo=yes" } else { "" };
+        let alb_s = if br.albedo_png.is_some() {
+            " albedo=yes"
+        } else {
+            ""
+        };
         let orm_s = if br.orm_png.is_some() { " orm=yes" } else { "" };
         out.push_str(&format!(
             "bake: res={}x{} texels={} mean_ao={:.2} avg_nrm_delta={:.1}deg{alb_s}{orm_s}\n",
@@ -488,13 +619,21 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
         ));
     }
     if !asset.lods.is_empty() {
-        let ls = asset.lods.iter().map(|(n, m)| format!("{n}:{}t", m.tris.len())).collect::<Vec<_>>().join(" ");
+        let ls = asset
+            .lods
+            .iter()
+            .map(|(n, m)| format!("{n}:{}t", m.tris.len()))
+            .collect::<Vec<_>>()
+            .join(" ");
         out.push_str(&format!("lods: {ls}\n"));
     }
     if let Some(ref hr) = asset.hull_report {
         out.push_str(&format!(
             "hulls: count={} max_verts={} concavity={:.1}% hull_vol={:.4}m3\n",
-            hr.hulls.len(), hr.max_verts_per_hull, hr.concavity_ratio * 100.0, hr.total_hull_volume
+            hr.hulls.len(),
+            hr.max_verts_per_hull,
+            hr.concavity_ratio * 100.0,
+            hr.total_hull_volume
         ));
     }
     if let Some(ref pr) = asset.physics_report {
@@ -509,15 +648,22 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
     if let Some(ref sr) = asset.stabilize_report {
         out.push_str(&format!(
             "stabilize: margin={:.3}->{:.3}m tip={:.1}->{:.1}deg stable={} dvol={:.3}%\n",
-            sr.margin_before, sr.margin_after, sr.tip_angle_before_deg, sr.tip_angle_after_deg,
-            sr.stable_after, sr.volume_rel_delta * 100.0
+            sr.margin_before,
+            sr.margin_after,
+            sr.tip_angle_before_deg,
+            sr.tip_angle_after_deg,
+            sr.stable_after,
+            sr.volume_rel_delta * 100.0
         ));
     }
     if let Some(ref fr) = asset.fair_report {
         out.push_str(&format!(
             "fair: iters={} panel_rms={:.2}->{:.2}deg dvol={:.3}% max_disp={:.4}m\n",
-            fr.iters_applied, fr.panel_rms_before_deg, fr.panel_rms_after_deg,
-            fr.volume_rel_delta * 100.0, fr.max_displacement
+            fr.iters_applied,
+            fr.panel_rms_before_deg,
+            fr.panel_rms_after_deg,
+            fr.volume_rel_delta * 100.0,
+            fr.max_displacement
         ));
     }
     if let Some(ref ar) = asset.audit_report {
@@ -529,17 +675,30 @@ fn format_summary_with_stats(ok: bool, ms: f64, asset: &AssetState, st: &MeshSta
     }
     if let Some(ref qr) = asset.quad_report {
         out.push_str(&format!(
-            "quads: count={} tris={} quad_ratio={:.1}% ang_out={:.2}% avg_dev={:.1}deg\n",
-            qr.quads.len(), qr.residual_tris.len(), qr.quad_tri_ratio * 100.0,
-            qr.angle_outliers_pct, qr.mean_angle_dev_deg
+            "quads: count={} tris={} quad_ratio={:.1}% sl={:.3} charts={} irreg={} sj={:.3} ang_out={:.2}% avg_dev={:.1}deg\n",
+            qr.quads.len(),
+            qr.residual_tris.len(),
+            qr.quad_tri_ratio * 100.0,
+            qr.loop_simplicity,
+            qr.chart_count,
+            qr.irregular_verts,
+            qr.scaled_jacobian_mean,
+            qr.angle_outliers_pct,
+            qr.mean_angle_dev_deg
         ));
     }
     if let Some(ref lr) = asset.local_report {
         out.push_str(&format!(
             "local: K={} R={} U_out={} seam={} IC={:.1}% defects={}->{} min_q={:.2}->{:.2}\n",
-            lr.protected_faces, lr.band_faces, lr.edited_faces_after, lr.interface_edges,
-            lr.interface_completeness_pct, lr.defects_before, lr.defects_after,
-            lr.min_quality_before, lr.min_quality_after
+            lr.protected_faces,
+            lr.band_faces,
+            lr.edited_faces_after,
+            lr.interface_edges,
+            lr.interface_completeness_pct,
+            lr.defects_before,
+            lr.defects_after,
+            lr.min_quality_before,
+            lr.min_quality_after
         ));
     }
     for e in errors {
@@ -567,12 +726,23 @@ fn json_escape(s: &str) -> String {
 }
 
 /// Zero-dependency structured JSON telemetry matching Forma's `--json` CLI ergonomics.
-pub fn format_summary_json(ok: bool, elapsed_ms: f64, asset: &AssetState, errors: &[String]) -> String {
+pub fn format_summary_json(
+    ok: bool,
+    elapsed_ms: f64,
+    asset: &AssetState,
+    errors: &[String],
+) -> String {
     let st = asset.mesh.stats();
     format_summary_json_with_stats(ok, elapsed_ms, asset, &st, errors)
 }
 
-fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState, st: &MeshStats, errors: &[String]) -> String {
+fn format_summary_json_with_stats(
+    ok: bool,
+    elapsed_ms: f64,
+    asset: &AssetState,
+    st: &MeshStats,
+    errors: &[String],
+) -> String {
     let bb = st.bbox;
     let sz = bb.size();
     let mut s = String::with_capacity(1024);
@@ -639,8 +809,8 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
 
     if let Some(ref uv) = asset.uv_report {
         s.push_str(&format!(
-            ",\"uv\":{{\"charts\":{},\"coverage\":{:.5},\"overlap\":{},\"texel_cv\":{:.5}}}",
-            uv.charts, uv.coverage, uv.overlapping_charts, uv.texel_cv
+            ",\"uv\":{{\"charts\":{},\"coverage\":{:.5},\"overlap\":{},\"texel_cv\":{:.5},\"omega_p95_deg\":{:.4}}}",
+            uv.charts, uv.coverage, uv.overlapping_charts, uv.texel_cv, uv.omega_p95_deg
         ));
     }
     if let Some(ref br) = asset.bake_report {
@@ -661,7 +831,10 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
     if let Some(ref hr) = asset.hull_report {
         s.push_str(&format!(
             ",\"hulls\":{{\"count\":{},\"max_verts\":{},\"concavity\":{:.5},\"volume\":{:.6}}}",
-            hr.hulls.len(), hr.max_verts_per_hull, hr.concavity_ratio, hr.total_hull_volume
+            hr.hulls.len(),
+            hr.max_verts_per_hull,
+            hr.concavity_ratio,
+            hr.total_hull_volume
         ));
     }
     if let Some(ref pr) = asset.physics_report {
@@ -699,8 +872,10 @@ fn format_summary_json_with_stats(ok: bool, elapsed_ms: f64, asset: &AssetState,
     }
     if let Some(ref qr) = asset.quad_report {
         s.push_str(&format!(
-            ",\"quads\":{{\"count\":{},\"residual_tris\":{},\"quad_ratio\":{:.5},\"quad_face_ratio\":{:.5},\"mean_angle_dev_deg\":{:.3},\"angle_outliers_pct\":{:.3},\"mean_dihedral_deg\":{:.3},\"non_manifold_edges\":{}}}",
+            ",\"quads\":{{\"count\":{},\"residual_tris\":{},\"quad_ratio\":{:.5},\"quad_face_ratio\":{:.5},\"loop_simplicity\":{:.5},\"face_loop_simplicity\":{:.5},\"edge_loop_simplicity\":{:.5},\"chart_count\":{},\"irregular_verts\":{},\"scaled_jacobian_mean\":{:.5},\"scaled_jacobian_min\":{:.5},\"mean_angle_dev_deg\":{:.3},\"angle_outliers_pct\":{:.3},\"mean_dihedral_deg\":{:.3},\"non_manifold_edges\":{}}}",
             qr.quads.len(), qr.residual_tris.len(), qr.quad_tri_ratio, qr.quad_face_ratio,
+            qr.loop_simplicity, qr.face_loop_simplicity, qr.edge_loop_simplicity,
+            qr.chart_count, qr.irregular_verts, qr.scaled_jacobian_mean, qr.scaled_jacobian_min,
             qr.mean_angle_dev_deg, qr.angle_outliers_pct, qr.mean_dihedral_deg, qr.non_manifold_edges
         ));
     }
@@ -725,7 +900,9 @@ fn join_pipe_statements(src: &str) -> Vec<(usize, String)> {
     for (idx, raw) in src.lines().enumerate() {
         let ln = idx + 1;
         let stripped = strip_comment(raw).trim();
-        if stripped.is_empty() { continue; }
+        if stripped.is_empty() {
+            continue;
+        }
         if stripped.starts_with('|') {
             if let Some(last) = out.last_mut() {
                 last.1.push(' ');
@@ -743,8 +920,11 @@ fn join_pipe_statements(src: &str) -> Vec<(usize, String)> {
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     for (i, ch) in line.char_indices() {
-        if ch == '"' { in_str = !in_str; }
-        else if ch == '#' && !in_str { return &line[..i]; }
+        if ch == '"' {
+            in_str = !in_str;
+        } else if ch == '#' && !in_str {
+            return &line[..i];
+        }
     }
     line
 }
@@ -758,7 +938,10 @@ enum Val {
 
 impl Val {
     fn as_f64(&self) -> Result<f64, String> {
-        match self { Val::Num(n) => Ok(*n), _ => Err(format!("expected number, got {self:?}")) }
+        match self {
+            Val::Num(n) => Ok(*n),
+            _ => Err(format!("expected number, got {self:?}")),
+        }
     }
     fn as_bool(&self) -> Result<bool, String> {
         match self {
@@ -796,7 +979,11 @@ fn parse_assert_clause(s: &str) -> Option<String> {
     } else {
         rest
     };
-    if expr.is_empty() { None } else { Some(expr.to_string()) }
+    if expr.is_empty() {
+        None
+    } else {
+        Some(expr.to_string())
+    }
 }
 
 fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> Result<(), String> {
@@ -825,8 +1012,11 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let floaters = opt_f64(&call, "floaters")?.unwrap_or(0.0) as usize;
                 let flip = opt_f64(&call, "flip")?.unwrap_or(0.0);
                 let scale = opt_f64(&call, "scale")?.unwrap_or(1.0);
-                let mut m = generate_scan_fixture(&kind, subdiv, noise, holes, floaters, flip, scale)?;
-                if let Some(ref n) = lhs_name { m.name = n.clone(); }
+                let mut m =
+                    generate_scan_fixture(&kind, subdiv, noise, holes, floaters, flip, scale)?;
+                if let Some(ref n) = lhs_name {
+                    m.name = n.clone();
+                }
                 *asset = AssetState {
                     mesh: m,
                     high_mesh: None,
@@ -846,13 +1036,21 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let path = get_str(&call, 0, "path")?;
-                    let bytes = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+                    let bytes =
+                        fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
                     let ext = path.rsplit('.').next().unwrap_or("");
                     let name = lhs_name.clone().unwrap_or_else(|| {
-                        path.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset").to_string()
+                        path.rsplit('/')
+                            .next()
+                            .unwrap_or("asset")
+                            .split('.')
+                            .next()
+                            .unwrap_or("asset")
+                            .to_string()
                     });
                     let m: Mesh = match ext.to_ascii_lowercase().as_str() {
                         "glb" => parse_glb(&bytes, name)?,
+                        "ply" => parse_ply(&bytes, name)?,
                         "stl" => parse_stl(&bytes, name)?,
                         "obj" => {
                             let s = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8 OBJ")?;
@@ -878,7 +1076,10 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = call;
-                    return Err("load(path) requires native filesystem; in WASM pass bytes via loadMesh()".into());
+                    return Err(
+                        "load(path) requires native filesystem; in WASM pass bytes via loadMesh()"
+                            .into(),
+                    );
                 }
             }
             "weld" => {
@@ -914,14 +1115,25 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.quad_report = None;
             }
             "fill_holes" => {
-                let max_edges = opt_f64_pos(&call, 0, "max_edges")?.unwrap_or(512.0).max(3.0) as usize;
+                let max_edges = opt_f64_pos(&call, 0, "max_edges")?
+                    .unwrap_or(512.0)
+                    .max(3.0) as usize;
                 fill_holes(&mut asset.mesh, max_edges);
+                // Caps only append triangles. Existing authored pairs stay valid.
+                asset.mesh.surfaces.clear();
+                asset.mesh.tri_surface.clear();
                 asset.quad_report = None;
             }
             "rotate" | "rot" => {
-                let rx = opt_f64(&call, "x")?.or(opt_f64_pos(&call, 0, "x")?).unwrap_or(0.0);
-                let ry = opt_f64(&call, "y")?.or(opt_f64_pos(&call, 1, "y")?).unwrap_or(0.0);
-                let rz = opt_f64(&call, "z")?.or(opt_f64_pos(&call, 2, "z")?).unwrap_or(0.0);
+                let rx = opt_f64(&call, "x")?
+                    .or(opt_f64_pos(&call, 0, "x")?)
+                    .unwrap_or(0.0);
+                let ry = opt_f64(&call, "y")?
+                    .or(opt_f64_pos(&call, 1, "y")?)
+                    .unwrap_or(0.0);
+                let rz = opt_f64(&call, "z")?
+                    .or(opt_f64_pos(&call, 2, "z")?)
+                    .unwrap_or(0.0);
                 rotate_euler(&mut asset.mesh, rx, ry, rz);
                 if let Some(ref mut hm) = asset.high_mesh {
                     rotate_euler(Arc::make_mut(hm), rx, ry, rz);
@@ -930,29 +1142,50 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.physics_report = None;
             }
             "move" | "translate" => {
-                let dx = opt_f64(&call, "x")?.or(opt_f64_pos(&call, 0, "x")?).unwrap_or(0.0);
-                let dy = opt_f64(&call, "y")?.or(opt_f64_pos(&call, 1, "y")?).unwrap_or(0.0);
-                let dz = opt_f64(&call, "z")?.or(opt_f64_pos(&call, 2, "z")?).unwrap_or(0.0);
+                let dx = opt_f64(&call, "x")?
+                    .or(opt_f64_pos(&call, 0, "x")?)
+                    .unwrap_or(0.0);
+                let dy = opt_f64(&call, "y")?
+                    .or(opt_f64_pos(&call, 1, "y")?)
+                    .unwrap_or(0.0);
+                let dz = opt_f64(&call, "z")?
+                    .or(opt_f64_pos(&call, 2, "z")?)
+                    .unwrap_or(0.0);
                 let d = Vec3::new(dx, dy, dz);
                 for v in &mut asset.mesh.verts {
                     *v = *v + d;
                 }
+                asset.mesh.translate_surfaces(d);
                 if let Some(ref mut hm) = asset.high_mesh {
-                    for v in &mut Arc::make_mut(hm).verts {
+                    let hm_mut = Arc::make_mut(hm);
+                    for v in &mut hm_mut.verts {
                         *v = *v + d;
                     }
+                    hm_mut.translate_surfaces(d);
                 }
                 asset.hull_report = None;
                 asset.physics_report = None;
             }
             "scale" => {
-                let (sx, sy, sz) = if call.kw.contains_key("x") || call.kw.contains_key("y") || call.kw.contains_key("z") || call.pos.len() >= 3 {
-                    let sx = opt_f64(&call, "x")?.or(opt_f64_pos(&call, 0, "x")?).unwrap_or(1.0);
-                    let sy = opt_f64(&call, "y")?.or(opt_f64_pos(&call, 1, "y")?).unwrap_or(1.0);
-                    let sz = opt_f64(&call, "z")?.or(opt_f64_pos(&call, 2, "z")?).unwrap_or(1.0);
+                let (sx, sy, sz) = if call.kw.contains_key("x")
+                    || call.kw.contains_key("y")
+                    || call.kw.contains_key("z")
+                    || call.pos.len() >= 3
+                {
+                    let sx = opt_f64(&call, "x")?
+                        .or(opt_f64_pos(&call, 0, "x")?)
+                        .unwrap_or(1.0);
+                    let sy = opt_f64(&call, "y")?
+                        .or(opt_f64_pos(&call, 1, "y")?)
+                        .unwrap_or(1.0);
+                    let sz = opt_f64(&call, "z")?
+                        .or(opt_f64_pos(&call, 2, "z")?)
+                        .unwrap_or(1.0);
                     (sx, sy, sz)
                 } else {
-                    let s = opt_f64_pos(&call, 0, "s")?.or(opt_f64(&call, "factor")?).ok_or("scale requires factor or x/y/z")?;
+                    let s = opt_f64_pos(&call, 0, "s")?
+                        .or(opt_f64(&call, "factor")?)
+                        .ok_or("scale requires factor or x/y/z")?;
                     (s, s, s)
                 };
                 if sx.abs() < 1e-12 || sy.abs() < 1e-12 || sz.abs() < 1e-12 {
@@ -960,6 +1193,12 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 }
                 for v in &mut asset.mesh.verts {
                     *v = Vec3::new(v.x * sx, v.y * sy, v.z * sz);
+                }
+                if sx > 0.0 && (sx - sy).abs() <= 1e-9 * sx && (sx - sz).abs() <= 1e-9 * sx {
+                    asset.mesh.scale_surfaces_uniform(sx);
+                } else {
+                    asset.mesh.surfaces.clear();
+                    asset.mesh.tri_surface.clear();
                 }
                 if sx * sy * sz < 0.0 {
                     fix_normals(&mut asset.mesh);
@@ -1032,6 +1271,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .unwrap_or(0.02);
                 let depth = opt_f64(&call, "depth")?;
                 flatten_base(&mut asset.mesh, tol, depth);
+                asset.mesh.clear_topology_hints();
                 asset.uv_report = None;
                 asset.bake_report = None;
                 asset.hull_report = None;
@@ -1049,6 +1289,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .or(opt_f64_pos(&call, 1, "tol")?)
                     .unwrap_or(1e-4);
                 simplify_planar(&mut asset.mesh, angle, tol);
+                asset.mesh.clear_topology_hints();
                 asset.uv_report = None;
                 asset.bake_report = None;
                 asset.hull_report = None;
@@ -1061,8 +1302,8 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .unwrap_or(1.0)
                     .clamp(0.0, 4.0) as usize;
                 let compensate = opt_bool(&call, "compensate")?.unwrap_or(true);
-                let crease_angle_deg = opt_f64(&call, "crease")?
-                    .or(opt_f64(&call, "crease_angle")?);
+                let crease_angle_deg =
+                    opt_f64(&call, "crease")?.or(opt_f64(&call, "crease_angle")?);
                 let wpi_iters = opt_f64(&call, "iters")?.unwrap_or(12.0).max(1.0) as usize;
                 subdivide_loop(
                     &mut asset.mesh,
@@ -1073,6 +1314,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                         wpi_iters,
                     },
                 );
+                asset.mesh.clear_topology_hints();
                 // UVs and vertex colors are smoothly subdivided & preserved!
                 asset.bake_report = None;
                 asset.hull_report = None;
@@ -1089,6 +1331,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .unwrap_or(asset.mesh.tris.len() as f64) as usize;
                 let iters = opt_f64(&call, "iters")?.unwrap_or(3.0) as usize;
                 remesh_isotropic(&mut asset.mesh, target, iters);
+                asset.mesh.clear_topology_hints();
                 asset.uv_report = None;
                 asset.bake_report = None;
                 asset.hull_report = None;
@@ -1106,7 +1349,10 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     let cx = opt_f64(&call, "cx")?.unwrap_or(0.0);
                     let cy = opt_f64(&call, "cy")?.unwrap_or(0.0);
                     let cz = opt_f64(&call, "cz")?.unwrap_or(0.0);
-                    LocalSelection::Sphere { center: Vec3::new(cx, cy, cz), radius: r }
+                    LocalSelection::Sphere {
+                        center: Vec3::new(cx, cy, cz),
+                        radius: r,
+                    }
                 } else if call.kw.contains_key("min_x")
                     || call.kw.contains_key("max_x")
                     || call.kw.contains_key("min_y")
@@ -1149,7 +1395,8 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let smooth = opt_f64(&call, "smooth")?.unwrap_or(0.35);
                 let project = opt_bool(&call, "project")?.unwrap_or(true);
                 let fill_open_holes = opt_bool(&call, "fill_holes")?.unwrap_or(true);
-                let max_hole_edges = opt_f64(&call, "max_edges")?.unwrap_or(128.0).max(3.0) as usize;
+                let max_hole_edges =
+                    opt_f64(&call, "max_edges")?.unwrap_or(128.0).max(3.0) as usize;
 
                 let lr = local_remesh(
                     &mut asset.mesh,
@@ -1167,6 +1414,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     },
                 );
                 asset.local_report = Some(Arc::new(lr));
+                asset.mesh.clear_topology_hints();
                 if !asset.mesh.has_uvs() {
                     asset.uv_report = None;
                 }
@@ -1185,6 +1433,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let smooth = opt_f64(&call, "smooth")?.unwrap_or(2.0) as usize;
                 let project = opt_bool(&call, "project")?.unwrap_or(true);
                 voxel_remesh(&mut asset.mesh, res, smooth, project);
+                asset.mesh.clear_topology_hints();
                 asset.uv_report = None;
                 asset.bake_report = None;
                 asset.hull_report = None;
@@ -1199,6 +1448,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .or(opt_f64(&call, "target")?)
                     .ok_or("decimate requires tris=N")? as usize;
                 decimate_qem(&mut asset.mesh, target);
+                asset.mesh.clear_topology_hints();
                 asset.uv_report = None;
                 asset.bake_report = None;
                 asset.quad_report = None;
@@ -1210,20 +1460,79 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .unwrap_or(30.0);
                 let min_corner_deg = opt_f64(&call, "min_corner")?.unwrap_or(25.0);
                 let max_corner_deg = opt_f64(&call, "max_corner")?.unwrap_or(155.0);
-                let preserve_uvs = opt_bool(&call, "preserve_uvs")?.unwrap_or(true);
-                let retopo = opt_bool(&call, "retopo")?.unwrap_or(false);
+                let target_quads = match opt_f64(&call, "quads")?
+                    .or(opt_f64(&call, "target_quads")?)
+                {
+                    Some(v) if v.is_finite() && v >= 6.0 => Some(v.round() as usize),
+                    Some(v) => {
+                        return Err(format!(
+                            "quadrify quads= must be a finite number >= 6 (got {v})"
+                        ))
+                    }
+                    None => None,
+                };
+                let quad_size = match opt_f64(&call, "size")?
+                    .or(opt_f64(&call, "quad_size")?)
+                    .or(opt_f64(&call, "edge_len")?)
+                {
+                    Some(v) if v.is_finite() && v > 1e-7 => Some(v),
+                    Some(v) => {
+                        return Err(format!(
+                            "quadrify size= must be a finite positive length (got {v})"
+                        ))
+                    }
+                    None => None,
+                };
+                let retopo = opt_bool(&call, "retopo")?
+                    .unwrap_or(target_quads.is_some() || quad_size.is_some());
                 let all_quads = opt_bool(&call, "all_quads")?.unwrap_or(false);
-                let qr = quadrify_retopo(
-                    &mut asset.mesh,
-                    QuadOptions {
-                        max_angle_deg,
-                        min_corner_deg,
-                        max_corner_deg,
-                        preserve_uvs,
-                        retopo,
-                        all_quads,
-                    },
-                );
+                let preserve_uvs = opt_bool(&call, "preserve_uvs")?.unwrap_or(!retopo);
+                let prev_tris = asset.mesh.tris.len();
+                let qr = if opt_bool(&call, "authored_only")?.unwrap_or(false) {
+                    if retopo || all_quads {
+                        return Err("authored_only conflicts with retopo and all_quads".into());
+                    }
+                    hullyeah_core::quad::authored_quads(&asset.mesh, max_angle_deg)
+                } else {
+                    let has_tex_uvs = (asset.mesh.albedo_tex.is_some()
+                        || asset.mesh.materials.iter().any(|m| m.albedo_tex.is_some()))
+                        && asset.mesh.has_uvs();
+                    if (retopo || all_quads) && has_tex_uvs && asset.high_mesh.is_none() {
+                        asset.high_mesh = Some(Arc::new(asset.mesh.clone()));
+                    }
+                    if retopo && !preserve_uvs {
+                        asset.mesh.uvs.clear();
+                    }
+                    if !retopo && !all_quads {
+                        if let Some(tq) = target_quads {
+                            let t_tris = (tq * 2).max(12);
+                            if t_tris < asset.mesh.tris.len() {
+                                decimate_qem(&mut asset.mesh, t_tris);
+                            }
+                        }
+                    }
+                    quadrify_retopo(
+                        &mut asset.mesh,
+                        QuadOptions {
+                            max_angle_deg,
+                            min_corner_deg,
+                            max_corner_deg,
+                            preserve_uvs,
+                            retopo,
+                            all_quads,
+                            target_quads,
+                            quad_size,
+                        },
+                    )
+                };
+                if !asset.mesh.has_uvs() {
+                    asset.uv_report = None;
+                }
+                if asset.mesh.tris.len() != prev_tris || (retopo && !preserve_uvs) {
+                    asset.bake_report = None;
+                    asset.hull_report = None;
+                    asset.physics_report = None;
+                }
                 asset.quad_report = Some(Arc::new(qr));
             }
             "lod" => {
@@ -1242,10 +1551,15 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 }
                 asset.lods = Arc::new(new_lods);
             }
-            "uv_pack" => {
+            "uv_pack" | "unwrap" => {
                 let angle = opt_f64(&call, "angle")?.unwrap_or(45.0);
                 let margin = opt_f64(&call, "margin")?.unwrap_or(0.01);
-                let rep = unwrap_and_pack_uvs(&mut asset.mesh, angle, margin);
+                let rep = unwrap_and_pack_quad_uvs(
+                    &mut asset.mesh,
+                    asset.quad_report.as_deref(),
+                    angle,
+                    margin,
+                );
                 asset.uv_report = Some(rep);
             }
             "bake_maps" | "bake" => {
@@ -1259,14 +1573,8 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 };
                 let use_gpu = opt_bool(&call, "gpu")?.unwrap_or(false);
                 let high = asset.high_mesh.as_deref().unwrap_or(&asset.mesh);
-                let br = bake_pbr_maps_with_options(
-                    &asset.mesh,
-                    high,
-                    res,
-                    samples,
-                    ao_mode,
-                    use_gpu,
-                )?;
+                let br =
+                    bake_pbr_maps_with_options(&asset.mesh, high, res, samples, ao_mode, use_gpu)?;
                 asset.bake_report = Some(Arc::new(br));
             }
             "decompose" | "hulls" => {
@@ -1310,7 +1618,8 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     },
                 );
                 asset.stabilize_report = Some(Arc::new(sr));
-                asset.physics_report = Some(Arc::new(compute_physics_report(&asset.mesh, None, None)));
+                asset.physics_report =
+                    Some(Arc::new(compute_physics_report(&asset.mesh, None, None)));
                 asset.hull_report = None;
                 asset.audit_report = None;
             }
@@ -1321,11 +1630,20 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .clamp(1.0, 16.0) as usize;
                 let tau = opt_f64(&call, "tau")?.unwrap_or(0.0025);
                 let restore = opt_f64(&call, "restore")?.unwrap_or(0.35);
-                let crease_deg = if let Some(b) = call.kw.get("crease").and_then(|v| v.as_bool().ok()) {
-                    if b { Some(60.0) } else { None }
-                } else {
-                    Some(opt_f64(&call, "crease")?.or(opt_f64(&call, "crease_deg")?).unwrap_or(60.0))
-                };
+                let crease_deg =
+                    if let Some(b) = call.kw.get("crease").and_then(|v| v.as_bool().ok()) {
+                        if b {
+                            Some(60.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(
+                            opt_f64(&call, "crease")?
+                                .or(opt_f64(&call, "crease_deg")?)
+                                .unwrap_or(60.0),
+                        )
+                    };
                 let pin_base = opt_bool(&call, "pin_base")?.unwrap_or(true);
                 let preserve_volume = opt_bool(&call, "preserve_volume")?.unwrap_or(true);
                 let fr = fair_mesh(
@@ -1379,7 +1697,9 @@ fn split_assign(s: &str) -> Option<(&str, &str)> {
             b'=' if !in_str && depth == 0 => {
                 let next_eq = b.get(i + 1) == Some(&b'=');
                 let prev_op = i > 0 && matches!(b[i - 1], b'=' | b'!' | b'<' | b'>');
-                if !next_eq && !prev_op { return Some((&s[..i], &s[i + 1..])); }
+                if !next_eq && !prev_op {
+                    return Some((&s[..i], &s[i + 1..]));
+                }
             }
             _ => {}
         }
@@ -1393,19 +1713,35 @@ fn split_top_level(s: &str, delim: char) -> Vec<String> {
     let mut depth = 0i32;
     let mut in_str = false;
     for ch in s.chars() {
-        if ch == '"' { in_str = !in_str; cur.push(ch); }
-        else if !in_str && (ch == '(' || ch == '[') { depth += 1; cur.push(ch); }
-        else if !in_str && (ch == ')' || ch == ']') { depth -= 1; cur.push(ch); }
-        else if !in_str && depth == 0 && ch == delim { out.push(cur.trim().to_string()); cur.clear(); }
-        else { cur.push(ch); }
+        if ch == '"' {
+            in_str = !in_str;
+            cur.push(ch);
+        } else if !in_str && (ch == '(' || ch == '[') {
+            depth += 1;
+            cur.push(ch);
+        } else if !in_str && (ch == ')' || ch == ']') {
+            depth -= 1;
+            cur.push(ch);
+        } else if !in_str && depth == 0 && ch == delim {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
     }
-    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
     out
 }
 
 fn parse_call(s: &str) -> Result<Call, String> {
-    let open = s.find('(').ok_or_else(|| format!("expected function call, got '{s}'"))?;
-    let close = s.rfind(')').ok_or_else(|| format!("missing ')' in '{s}'"))?;
+    let open = s
+        .find('(')
+        .ok_or_else(|| format!("expected function call, got '{s}'"))?;
+    let close = s
+        .rfind(')')
+        .ok_or_else(|| format!("missing ')' in '{s}'"))?;
     let name = s[..open].trim().to_string();
     let inner = s[open + 1..close].trim();
     let mut pos = Vec::new();
@@ -1426,25 +1762,47 @@ fn parse_val(s: &str) -> Result<Val, String> {
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         return Ok(Val::Str(s[1..s.len() - 1].to_string()));
     }
-    if s == "true" { return Ok(Val::Bool(true)); }
-    if s == "false" { return Ok(Val::Bool(false)); }
-    if let Ok(n) = s.parse::<f64>() { return Ok(Val::Num(n)); }
+    if s == "true" {
+        return Ok(Val::Bool(true));
+    }
+    if s == "false" {
+        return Ok(Val::Bool(false));
+    }
+    if let Ok(n) = s.parse::<f64>() {
+        return Ok(Val::Num(n));
+    }
     Ok(Val::Str(s.to_string()))
 }
 
 fn get_str(c: &Call, idx: usize, key: &str) -> Result<String, String> {
-    if let Some(v) = c.kw.get(key) { return v.as_str(); }
-    c.pos.get(idx).ok_or_else(|| format!("missing arg '{key}'"))?.as_str()
+    if let Some(v) = c.kw.get(key) {
+        return v.as_str();
+    }
+    c.pos
+        .get(idx)
+        .ok_or_else(|| format!("missing arg '{key}'"))?
+        .as_str()
 }
 fn opt_f64(c: &Call, key: &str) -> Result<Option<f64>, String> {
-    match c.kw.get(key) { Some(v) => Ok(Some(v.as_f64()?)), None => Ok(None) }
+    match c.kw.get(key) {
+        Some(v) => Ok(Some(v.as_f64()?)),
+        None => Ok(None),
+    }
 }
 fn opt_f64_pos(c: &Call, idx: usize, key: &str) -> Result<Option<f64>, String> {
-    if let Some(v) = c.kw.get(key) { return Ok(Some(v.as_f64()?)); }
-    match c.pos.get(idx) { Some(v) => Ok(Some(v.as_f64()?)), None => Ok(None) }
+    if let Some(v) = c.kw.get(key) {
+        return Ok(Some(v.as_f64()?));
+    }
+    match c.pos.get(idx) {
+        Some(v) => Ok(Some(v.as_f64()?)),
+        None => Ok(None),
+    }
 }
 fn opt_bool(c: &Call, key: &str) -> Result<Option<bool>, String> {
-    match c.kw.get(key) { Some(v) => Ok(Some(v.as_bool()?)), None => Ok(None) }
+    match c.kw.get(key) {
+        Some(v) => Ok(Some(v.as_bool()?)),
+        None => Ok(None),
+    }
 }
 
 /// Compact ~360-token zero-shot language reference.
@@ -1593,10 +1951,17 @@ statue = scan_fixture("statue", subdiv=5, noise=0.004, holes=2, floaters=2, flip
   | assert(uv_coverage >= 0.20)
 "#;
         let out = s.eval(script, true);
-        assert!(out.ok, "piped assert(...) should succeed, got:\n{}", out.summary);
+        assert!(
+            out.ok,
+            "piped assert(...) should succeed, got:\n{}",
+            out.summary
+        );
 
         let out_bad = s.eval("assert(tris < 10)\n", true);
-        assert!(!out_bad.ok, "parenthesized strict assert must enforce contract");
+        assert!(
+            !out_bad.ok,
+            "parenthesized strict assert must enforce contract"
+        );
     }
 
     #[test]
@@ -1618,8 +1983,16 @@ assert tris <= 5
         let out = s.eval(bad, true);
         assert!(!out.ok);
         assert!(out.summary.contains("ROLLBACK"));
-        assert!(out.summary.contains("WT=ok"), "rollback must display candidate telemetry:\n{}", out.summary);
-        assert_eq!(s.asset.mesh.tris.len(), 0, "session state must remain rolled back");
+        assert!(
+            out.summary.contains("WT=ok"),
+            "rollback must display candidate telemetry:\n{}",
+            out.summary
+        );
+        assert_eq!(
+            s.asset.mesh.tris.len(),
+            0,
+            "session state must remain rolled back"
+        );
 
         // Verify O(1) Arc CoW checkpoint & rollback
         let ok_res = s.eval("m = scan_fixture(\"crate\", subdiv=3) | weld() | fix_normals() | normalize(height=1.0)\nassert watertight\n", true);
@@ -1630,28 +2003,52 @@ assert tris <= 5
         assert!(dec_res.ok);
         assert!(s.asset.mesh.tris.len() <= 28);
         s.rollback("base").unwrap();
-        assert_eq!(Arc::as_ptr(&s.asset), base_ptr, "rollback must reuse O(1) Arc snapshot");
+        assert_eq!(
+            Arc::as_ptr(&s.asset),
+            base_ptr,
+            "rollback must reuse O(1) Arc snapshot"
+        );
 
         // Verify physics() op + strict robotics assertions
         let phys_res = s.eval("| physics(density=2700) | assert(stable) | assert(mass > 10) | assert(support_margin > 0.1)\n", true);
-        assert!(phys_res.ok, "physics pipeline should pass:\n{}", phys_res.summary);
-        assert!(phys_res.summary.contains("physics: mass="), "summary should report physics:\n{}", phys_res.summary);
+        assert!(
+            phys_res.ok,
+            "physics pipeline should pass:\n{}",
+            phys_res.summary
+        );
+        assert!(
+            phys_res.summary.contains("physics: mass="),
+            "summary should report physics:\n{}",
+            phys_res.summary
+        );
 
         // Verify Scan-to-CAD pipeline (align_principal + flatten_base + simplify_planar)
         let cad_res = s.eval(
             r#"p = scan_fixture("crate", subdiv=4) | weld() | fix_normals() | rotate(x=18, y=-12, z=33) | align_principal() | flatten_base(tol=0.05) | simplify_planar(angle=2.0) | physics() | assert(watertight) | assert(grounded) | assert(stable) | assert(tris <= 16)"#,
             true,
         );
-        assert!(cad_res.ok, "Scan-to-CAD pipeline should pass:\n{}", cad_res.summary);
+        assert!(
+            cad_res.ok,
+            "Scan-to-CAD pipeline should pass:\n{}",
+            cad_res.summary
+        );
 
         // Verify shared Forma DSL verbs (units, move, scale, align_z0, rot), JSON output, & contract_failed flag
         let shared = s.eval(
             r#"p = scan_fixture("crate", subdiv=2, scale=1000) | weld() | fix_normals() | units("mm") | move(0, 0, 5) | align_z0() | scale(2.0) | rot(0, 0, 45) | physics() | assert(watertight) | assert(grounded)"#,
             true,
         );
-        assert!(shared.ok, "shared Forma DSL verbs failed:\n{}", shared.summary);
+        assert!(
+            shared.ok,
+            "shared Forma DSL verbs failed:\n{}",
+            shared.summary
+        );
         assert!(!shared.contract_failed);
-        assert!(shared.json.contains("\"ok\":true") && shared.json.contains("\"watertight\":true") && shared.json.contains("\"physics\":"));
+        assert!(
+            shared.json.contains("\"ok\":true")
+                && shared.json.contains("\"watertight\":true")
+                && shared.json.contains("\"physics\":")
+        );
 
         let fail_contract = s.eval("assert tris <= 2\n", true);
         assert!(!fail_contract.ok && fail_contract.contract_failed);
@@ -1670,33 +2067,68 @@ assert tris <= 5
             true,
         );
         assert!(qres.ok, "quadrify DSL pipeline failed:\n{}", qres.summary);
-        assert!(qres.summary.contains("quads: count="), "summary must report quads:\n{}", qres.summary);
-        assert!(qres.json.contains("\"quads\":{\"count\":"), "JSON must include quads telemetry:\n{}", qres.json);
+        assert!(
+            qres.summary.contains("quads: count="),
+            "summary must report quads:\n{}",
+            qres.summary
+        );
+        assert!(
+            qres.json.contains("\"quads\":{\"count\":"),
+            "JSON must include quads telemetry:\n{}",
+            qres.json
+        );
 
         // Verify K/R/U local_remesh() DSL op (holes + spatial sphere), telemetry, JSON, and IC==100 contract
         let lres = s.eval(
             r#"l = scan_fixture("statue", subdiv=6, holes=3, floaters=2) | weld() | keep_largest(1) | fix_normals() | normalize(height=1.8) | local_remesh(select="holes", rings=1, iters=3) | assert(watertight) | assert(ic == 100) | assert(protected_faces > 150)"#,
             true,
         );
-        assert!(lres.ok, "local_remesh(holes) DSL pipeline failed:\n{}", lres.summary);
-        assert!(lres.summary.contains("local: K=") && lres.summary.contains("IC=100.0%"), "summary must report local K/R/U:\n{}", lres.summary);
-        assert!(lres.json.contains("\"local\":{\"protected_faces\":"), "JSON must include local telemetry:\n{}", lres.json);
+        assert!(
+            lres.ok,
+            "local_remesh(holes) DSL pipeline failed:\n{}",
+            lres.summary
+        );
+        assert!(
+            lres.summary.contains("local: K=") && lres.summary.contains("IC=100.0%"),
+            "summary must report local K/R/U:\n{}",
+            lres.summary
+        );
+        assert!(
+            lres.json.contains("\"local\":{\"protected_faces\":"),
+            "JSON must include local telemetry:\n{}",
+            lres.json
+        );
 
         let sp = s.eval(
             r#"| uv_pack(angle=45, margin=0.01) | local_remesh(cx=0, cy=0, cz=1.5, radius=0.30, density=1.6, iters=2) | assert(watertight) | assert(ic == 100)"#,
             true,
         );
-        assert!(sp.ok, "local_remesh(sphere) DSL pipeline failed:\n{}", sp.summary);
-        assert!(s.asset.mesh.has_uvs(), "spatial local_remesh must preserve existing UVs");
+        assert!(
+            sp.ok,
+            "local_remesh(sphere) DSL pipeline failed:\n{}",
+            sp.summary
+        );
+        assert!(
+            s.asset.mesh.has_uvs(),
+            "spatial local_remesh must preserve existing UVs"
+        );
 
         // Verify shrinkage-compensated Loop subdivide() op + UV preservation
         let sub = s.eval(
             r#"s = scan_fixture("statue", subdiv=4) | weld() | fix_normals() | normalize(height=1.8) | uv_pack(angle=45) | subdivide(levels=2, compensate=true) | assert(watertight) | assert(val_irr <= 0.15) | assert(sl_1k == 0) | assert(zf_pct == 0)"#,
             true,
         );
-        assert!(sub.ok, "subdivide() + Kiln A.3 asserts failed:\n{}", sub.summary);
+        assert!(
+            sub.ok,
+            "subdivide() + Kiln A.3 asserts failed:\n{}",
+            sub.summary
+        );
         assert!(sub.summary.contains("topo: val_irr=") && sub.summary.contains("sl_1k="));
-        assert!(sub.json.contains("\"valence_irregularity\":") && sub.json.contains("\"small_loops_per_1k\":") && sub.json.contains("\"zero_face_pct\":"));
+        assert!(
+            sub.json.contains("\"valence_irregularity\":")
+                && sub.json.contains("\"small_loops_per_1k\":")
+                && sub.json.contains("\"zero_face_pct\":")
+        );
         assert!(s.asset.mesh.has_uvs(), "subdivide() must preserve UVs");
         assert!(s.asset.mesh.tris.len() >= 1000);
 
@@ -1722,8 +2154,36 @@ assert tris <= 5
   | assert(panel_rms_deg <= 25.0)"#,
             true,
         );
-        assert!(ft.ok, "fair/stabilize/audit DSL pipeline failed:\n{}", ft.summary);
-        assert!(ft.summary.contains("fair: iters=") && ft.summary.contains("stabilize: margin=") && ft.summary.contains("audit: islands=1"));
-        assert!(ft.json.contains("\"fair\":") && ft.json.contains("\"stabilize\":") && ft.json.contains("\"audit\":"));
+        assert!(
+            ft.ok,
+            "fair/stabilize/audit DSL pipeline failed:\n{}",
+            ft.summary
+        );
+        assert!(
+            ft.summary.contains("fair: iters=")
+                && ft.summary.contains("stabilize: margin=")
+                && ft.summary.contains("audit: islands=1")
+        );
+        assert!(
+            ft.json.contains("\"fair\":")
+                && ft.json.contains("\"stabilize\":")
+                && ft.json.contains("\"audit\":")
+        );
+
+        // Verify quadrify(quads=..., all_quads=true) and quadrify(size=..., all_quads=true) DSL density controls
+        let qc = s.eval(
+            r#"q1 = scan_fixture("statue", subdiv=5, noise=0.002) | weld(eps=1e-5) | fix_normals() | quadrify(quads=70, all_quads=true) | assert(watertight) | assert(quad_ratio == 1.0)"#,
+            true,
+        );
+        assert!(qc.ok, "quadrify(quads=70) failed:\n{}", qc.summary);
+        let q1_cnt = s.asset.quad_report.as_ref().unwrap().quads.len();
+
+        let qf = s.eval(
+            r#"q2 = scan_fixture("statue", subdiv=5, noise=0.002) | weld(eps=1e-5) | fix_normals() | quadrify(quads=480, all_quads=true) | assert(watertight) | assert(quad_ratio == 1.0)"#,
+            true,
+        );
+        assert!(qf.ok, "quadrify(quads=480) failed:\n{}", qf.summary);
+        let q2_cnt = s.asset.quad_report.as_ref().unwrap().quads.len();
+        assert!(q2_cnt > q1_cnt * 2, "expected q2 ({q2_cnt}) > 2 * q1 ({q1_cnt})");
     }
 }
