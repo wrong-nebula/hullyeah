@@ -437,6 +437,76 @@ mod tests {
     }
 
     #[test]
+    fn glb_keeps_source_albedo_texture_without_bake() {
+        // A textured asset that is only transformed (no bake) must keep its baseColorTexture.
+        let mut m = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+        let (tw, th) = (8u32, 4u32);
+        let rgba: Vec<u8> = (0..tw * th * 4).map(|i| (i * 37 % 251) as u8).collect();
+        let tex = Arc::new(Texture2D { width: tw, height: th, rgba: rgba.clone() });
+        m.materials = vec![PbrMaterial {
+            name: "painted".into(),
+            base_color: [1.0; 4],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            albedo_tex: Some(Arc::clone(&tex)),
+        }];
+        m.tri_mat = vec![0; m.tris.len()];
+        m.albedo_tex = Some(tex);
+        let mut asset = AssetState::new();
+        asset.mesh = m;
+
+        let reloaded = parse_glb(&export_glb(&asset, false), "reloaded").unwrap();
+        assert!(reloaded.has_uvs());
+        let rt = reloaded.albedo_tex.as_ref().expect("baseColorTexture dropped on export");
+        assert_eq!((rt.width, rt.height, &rt.rgba), (tw, th, &rgba));
+        assert!(reloaded.materials[0].albedo_tex.is_some());
+    }
+
+    #[test]
+    fn glb_metallic_roughness_texture_scales_the_factors() {
+        // One triangle, metallicFactor 1, texture with B (metallic) 0 and G (roughness) 128.
+        let png = encode_png_rgb(&[0, 128, 0].repeat(4), 2, 2);
+        let mut bin: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|v| v.to_le_bytes()).collect();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let mut json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
+                r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"#,
+                r#""materials":[{{"pbrMetallicRoughness":{{"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":0}}}}}}],"#,
+                r#""textures":[{{"source":0}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":{}}}],"#,
+                r#""buffers":[{{"byteLength":{}}}]}}"#
+            ),
+            png.len(),
+            bin.len()
+        )
+        .into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let mut glb = b"glTF".to_vec();
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&((28 + json.len() + bin.len()) as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+
+        let mat = &parse_glb(&glb, "mr").unwrap().materials[0];
+        assert!(mat.metallic.abs() < 1e-6, "metallic {}", mat.metallic);
+        assert!((mat.roughness - 128.0 / 255.0).abs() < 1e-3, "roughness {}", mat.roughness);
+    }
+
+    #[test]
     fn glb_scene_node_transforms_are_applied() {
         // Build a minimal GLB with a translated & 2x-scaled child node
         let mut bin: Vec<u8> = Vec::new();
