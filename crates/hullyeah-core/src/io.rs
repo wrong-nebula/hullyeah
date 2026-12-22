@@ -1381,16 +1381,43 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                         [0.74, 0.78, 0.84, 1.0]
                     }
                 });
-            let metallic = pbr
+            let mut metallic = pbr
                 .and_then(|p| p.get("metallicFactor"))
                 .and_then(|v| v.as_f64())
                 .map(|v| v.clamp(0.0, 1.0) as f32)
                 .unwrap_or(if pbr.is_some() { 1.0 } else { 0.1 });
-            let roughness = pbr
+            let mut roughness = pbr
                 .and_then(|p| p.get("roughnessFactor"))
                 .and_then(|v| v.as_f64())
                 .map(|v| v.clamp(0.0, 1.0) as f32)
                 .unwrap_or(if pbr.is_some() { 1.0 } else { 0.6 });
+            // The metallicRoughnessTexture is not kept, so fold its mean (G = roughness,
+            // B = metallic) into the factors. Otherwise the usual `metallicFactor: 1` with a
+            // mostly black B channel turns the whole asset into polished metal.
+            if let Some(png) = pbr
+                .and_then(|p| p.get("metallicRoughnessTexture"))
+                .and_then(|t| t.get("index"))
+                .and_then(|v| v.as_usize())
+                .and_then(|ti| textures_arr.and_then(|ts| ts.get(ti)))
+                .and_then(|t| t.get("source"))
+                .and_then(|v| v.as_usize())
+                .and_then(|ii| images_arr.and_then(|is| is.get(ii)))
+                .and_then(|img| img.get("bufferView"))
+                .and_then(|v| v.as_usize())
+                .and_then(|bi| buffer_views.get(bi))
+                .and_then(|bv| {
+                    let off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+                    bin.get(off..off.checked_add(len)?)
+                })
+            {
+                if let Ok(t) = decode_png(png) {
+                    let n = (t.rgba.len() / 4).max(1) as f64;
+                    let mean = |c: usize| t.rgba.iter().skip(c).step_by(4).map(|&v| v as f64).sum::<f64>() / n / 255.0;
+                    roughness *= mean(1) as f32;
+                    metallic *= mean(2) as f32;
+                }
+            }
             let emissive = jm
                 .get("emissiveFactor")
                 .and_then(|v| v.as_arr())
@@ -2812,14 +2839,52 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             r#"{{"name":{mname},"pbrMetallicRoughness":{{{pbr_base}}},"normalTexture":{{"index":0}},"occlusionTexture":{{"index":1,"strength":1.0}}{em}}}"#
         ));
     } else if !unbaked_mats.is_empty() {
+        // Re-embed each material's source baseColorTexture (deduplicated), so a textured asset
+        // that is only transformed, cleaned or given hulls keeps its look without `bake_maps`.
+        let mut images: Vec<String> = Vec::new();
+        let mut seen: Vec<(*const Texture2D, usize)> = Vec::new();
         for m in &unbaked_mats {
+            let tex = m
+                .albedo_tex
+                .as_ref()
+                .or(if unbaked_mats.len() == 1 { asset.mesh.albedo_tex.as_ref() } else { None })
+                .filter(|t| asset.mesh.has_uvs() && t.rgba.len() == (t.width * t.height * 4) as usize);
+            let tex_idx = tex.map(|t| {
+                let key = Arc::as_ptr(t);
+                if let Some(&(_, i)) = seen.iter().find(|(k, _)| *k == key) {
+                    return i;
+                }
+                let png = crate::png::encode_png_rgba(&t.rgba, t.width, t.height);
+                while bin.len() % 4 != 0 {
+                    bin.push(0);
+                }
+                let bv = bvs.len();
+                let off = bin.len();
+                bin.extend_from_slice(&png);
+                bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{}}}"#, png.len()));
+                images.push(format!(r#"{{"bufferView":{bv},"mimeType":"image/png"}}"#));
+                seen.push((key, images.len() - 1));
+                images.len() - 1
+            });
+            let base_tex = tex_idx
+                .map(|i| format!(r#""baseColorTexture":{{"index":{i}}},"#))
+                .unwrap_or_default();
             let mname = json_escape_str(&m.name);
             let em = fmt_emissive(m.emissive);
             materials_json.push(format!(
-                r#"{{"name":{mname},"pbrMetallicRoughness":{{"baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}{em}}}"#,
+                r#"{{"name":{mname},"pbrMetallicRoughness":{{{base_tex}"baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}{em}}}"#,
                 m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3],
                 m.metallic, m.roughness
             ));
+        }
+        if !images.is_empty() {
+            let textures: Vec<String> =
+                (0..images.len()).map(|i| format!(r#"{{"sampler":0,"source":{i}}}"#)).collect();
+            textures_chunk = format!(
+                r#""samplers":[{{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}}],"images":[{}],"textures":[{}],"#,
+                images.join(","),
+                textures.join(",")
+            );
         }
     } else {
         materials_json.push(

@@ -8,9 +8,17 @@ const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Encode tightly-packed RGB8 (`width * height * 3`) into a compressed PNG.
 pub fn encode_png_rgb(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    encode_png(rgb, width, height, 3)
+}
+
+/// Encode tightly-packed RGBA8 (`width * height * 4`) into a compressed PNG.
+pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    encode_png(rgba, width, height, 4)
+}
+
+fn encode_png(rgb: &[u8], width: u32, height: u32, bpp: usize) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    let bpp = 3usize;
     let stride = w * bpp;
     let mut filtered = Vec::with_capacity((stride + 1) * h);
 
@@ -68,7 +76,7 @@ pub fn encode_png_rgb(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    ihdr.extend_from_slice(&[8, if bpp == 4 { 6 } else { 2 }, 0, 0, 0]); // 8-bit RGB or RGBA
     write_png_chunk(&mut out, b"IHDR", &ihdr);
     write_png_chunk(&mut out, b"IDAT", &zlib);
     write_png_chunk(&mut out, b"IEND", &[]);
